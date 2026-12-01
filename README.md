@@ -10,6 +10,8 @@ A small shared weekly meal planner that runs with plain HTML, CSS, JavaScript, a
 - Add meals from the `+` button.
 - Click any meal slot to assign or clear a saved meal.
 - Shared data is saved in `data/meal-planner.json`.
+- Open planners check for updates every 10 seconds while visible and when you return to the tab.
+- Changes to different slots save together. If another device edits the same slot, the dialog shows the latest saved meals and keeps your selection available so you can review and retry.
 
 ## Run Locally
 

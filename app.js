@@ -1,10 +1,13 @@
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MEAL_TYPES = ["Breakfast", "Lunch", "Dinner"];
+const SYNC_INTERVAL_MS = 10_000;
 
 const state = {
   weekStart: startOfWeek(new Date()),
   meals: [],
   assignments: {},
+  revision: null,
+  saving: false,
   selectedSlot: null,
   expandedMealId: null,
   editingMealId: null,
@@ -21,6 +24,7 @@ const weekRange = document.querySelector("#weekRange");
 const mealList = document.querySelector("#mealList");
 const mealCount = document.querySelector("#mealCount");
 const toast = document.querySelector("#toast");
+const syncStatus = document.querySelector("#syncStatus");
 
 const mealDialog = document.querySelector("#mealDialog");
 const mealForm = document.querySelector("#mealForm");
@@ -45,9 +49,25 @@ const deleteMealDialog = document.querySelector("#deleteMealDialog");
 const deleteMealForm = document.querySelector("#deleteMealForm");
 const deleteMealMessage = document.querySelector("#deleteMealMessage");
 
+const editDialogs = [mealDialog, assignDialog, deleteMealDialog];
+for (const dialog of editDialogs) {
+  dialog.addEventListener("close", syncPlanner);
+  dialog.addEventListener("cancel", event => {
+    if (state.saving) event.preventDefault();
+  });
+}
+
+function setSaveError(dialog, message = "") {
+  const error = dialog.querySelector(".save-error");
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+
 document.querySelector("#addMealButton").addEventListener("click", () => {
   state.editingMealId = null;
   mealForm.reset();
+  setSaveError(mealDialog);
   mealDialogTitle.textContent = "Add Meal";
   saveMealButton.textContent = "Save meal";
   updateMealDuplicateWarning();
@@ -63,6 +83,7 @@ function openEditMealDialog(mealId) {
 
   state.editingMealId = mealId;
   mealForm.reset();
+  setSaveError(mealDialog);
   mealNameInput.value = meal.name;
   mealNotesInput.value = meal.notes || "";
   mealDialogTitle.textContent = "Edit Meal";
@@ -148,6 +169,10 @@ document.querySelector("#nextWeekButton").addEventListener("click", () => {
 });
 
 mealForm.addEventListener("submit", async event => {
+  if (state.saving) {
+    event.preventDefault();
+    return;
+  }
   if (event.submitter?.value === "cancel") {
     return;
   }
@@ -162,7 +187,7 @@ mealForm.addEventListener("submit", async event => {
 
   const editingIndex = state.meals.findIndex(meal => meal.id === state.editingMealId);
   if (state.editingMealId && editingIndex === -1) {
-    showToast("This meal is no longer available.");
+    setSaveError(mealDialog, "This meal was deleted in another tab or device. Copy your changes before closing.");
     return;
   }
 
@@ -173,30 +198,30 @@ mealForm.addEventListener("submit", async event => {
     notes,
     createdAt: previousMeal?.createdAt || new Date().toISOString(),
   };
+  const meals = [...state.meals];
+  if (editingIndex >= 0) {
+    meals[editingIndex] = meal;
+  } else {
+    meals.push(meal);
+  }
   state.mealSaving = true;
   saveMealButton.disabled = true;
-  if (editingIndex >= 0) {
-    state.meals[editingIndex] = meal;
-  } else {
-    state.meals.push(meal);
-  }
-
-  const saved = await saveData(previousMeal ? "Meal updated" : "Meal saved");
+  const saved = await saveData(mealDialog, { meals, assignments: state.assignments },
+    previousMeal ? "Meal updated" : "Meal saved",
+    latest => rebaseMeal(meal, previousMeal, latest));
   state.mealSaving = false;
   if (saved) {
     mealDialog.close();
   } else {
-    if (editingIndex >= 0) {
-      state.meals[editingIndex] = previousMeal;
-    } else {
-      state.meals = state.meals.filter(item => item.id !== meal.id);
-    }
-    render();
     updateMealDuplicateWarning();
   }
 });
 
 assignForm.addEventListener("submit", async event => {
+  if (state.saving) {
+    event.preventDefault();
+    return;
+  }
   if (event.submitter?.value === "cancel") {
     return;
   }
@@ -217,6 +242,10 @@ assignForm.addEventListener("submit", async event => {
 });
 
 deleteMealForm.addEventListener("submit", async event => {
+  if (state.saving) {
+    event.preventDefault();
+    return;
+  }
   if (event.submitter?.value === "cancel") {
     state.pendingDeleteMealId = null;
     return;
@@ -224,56 +253,161 @@ deleteMealForm.addEventListener("submit", async event => {
 
   event.preventDefault();
   const mealId = state.pendingDeleteMealId;
-  state.pendingDeleteMealId = null;
-  deleteMealDialog.close();
-
-  if (mealId) {
-    await deleteMeal(mealId);
+  if (mealId && await deleteMeal(mealId)) {
+    state.pendingDeleteMealId = null;
+    deleteMealDialog.close();
   }
 });
 
-async function loadData() {
+let syncing = false;
+
+function canSync() {
+  return !document.hidden && !state.saving && !editDialogs.some(dialog => dialog.open);
+}
+
+function setSyncStatus(message = "") {
+  if (!syncStatus) return;
+  syncStatus.textContent = message;
+  syncStatus.hidden = !message;
+}
+
+async function syncPlanner() {
+  if (syncing || !canSync()) {
+    return;
+  }
+  syncing = true;
+  const revision = state.revision;
   try {
-    const response = await fetch("api.php");
+    const response = await fetch("api.php", {
+      cache: "no-store",
+      headers: revision ? { "If-None-Match": `"${revision}"` } : {},
+      signal: AbortSignal.timeout?.(8_000),
+    });
+    const stillCurrent = () => canSync() && revision === state.revision;
+    if (response.status === 304) {
+      if (stillCurrent()) setSyncStatus();
+      return;
+    }
     if (!response.ok) {
       throw new Error(await responseErrorMessage(response, "Load failed"));
     }
 
     const data = await response.json();
-    state.meals = Array.isArray(data.meals) ? data.meals : [];
-    state.assignments = data.assignments && typeof data.assignments === "object" ? data.assignments : {};
-    render();
+    if (stillCurrent()) {
+      if (data?.revision !== revision) applySavedData(data);
+      setSyncStatus();
+    }
   } catch (error) {
-    showToast("Could not load shared data. Check README setup.");
+    if (canSync() && revision === state.revision) {
+      setSyncStatus(revision
+        ? "Could not check for updates. Showing the last saved copy."
+        : "Could not load the planner. Trying again when connected.");
+    }
     console.error(error);
-    render();
+  } finally {
+    syncing = false;
   }
 }
 
-async function saveData(message) {
+function applySavedData(data) {
+  if (!data || typeof data.revision !== "string" || !Array.isArray(data.meals)
+    || !data.assignments || typeof data.assignments !== "object") {
+    throw new Error("The server did not return a valid planner. Your changes are still in this tab.");
+  }
+  state.meals = data.meals;
+  state.assignments = data.assignments;
+  state.revision = data.revision;
+  render();
+}
+
+async function saveData(dialog, changes, message, rebase) {
+  setSaveError(dialog);
+  if (!state.revision) {
+    setSaveError(dialog, "The saved planner did not load. Copy any unsaved text before refreshing.");
+    return false;
+  }
+
+  state.saving = true;
   try {
-    const response = await fetch("api.php", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        meals: state.meals,
-        assignments: state.assignments,
-      }),
-    });
+    let revision = state.revision;
+    let proposal = changes;
+    let lastConflict = null;
+    for (let attempt = 0; ; attempt++) {
+      const response = await fetch("api.php", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...proposal, revision }),
+      });
 
-    if (!response.ok) {
-      throw new Error(await responseErrorMessage(response, "Save failed"));
+      if (response.status === 409) {
+        const result = await response.json();
+        if (result.current) {
+          const latest = result.current;
+          const rebased = attempt < 2 ? rebase?.(latest) : null;
+          if (rebased) {
+            lastConflict = latest;
+            revision = latest.revision;
+            proposal = rebased;
+            continue;
+          }
+          applySaveConflict(dialog, latest, result.error);
+        } else if (lastConflict) {
+          applySaveConflict(dialog, lastConflict, result.error);
+        }
+        throw new Error(result.error || "Review the latest planner before retrying your edit.");
+      }
+      if (!response.ok) {
+        throw new Error(await responseErrorMessage(response, "Save failed"));
+      }
+
+      applySavedData(await response.json());
+      setSyncStatus();
+      break;
     }
-
-    await response.json();
-    render();
     showToast(message);
     return true;
   } catch (error) {
-    showToast(error.message || "Could not save.");
-    console.error(error);
+    setSaveError(dialog, error.message || "Could not save. Please try again.");
     return false;
+  } finally {
+    state.saving = false;
   }
+}
+
+function rebaseMeal(draft, original, latest) {
+  const current = latest.meals.find(meal => meal.id === draft.id);
+  if (!original) {
+    return current ? null : { meals: [...latest.meals, draft], assignments: latest.assignments };
+  }
+  if (!current) return null;
+
+  const updated = { ...current };
+  for (const field of ["name", "notes"]) {
+    if (draft[field] === original[field]) continue;
+    if (current[field] !== original[field] && current[field] !== draft[field]) return null;
+    updated[field] = draft[field];
+  }
+  return {
+    meals: latest.meals.map(meal => meal.id === updated.id ? updated : meal),
+    assignments: latest.assignments,
+  };
+}
+
+function applySaveConflict(dialog, latest, message) {
+  const previous = state.meals.find(meal => meal.id === state.editingMealId);
+  applySavedData(latest);
+  const current = state.meals.find(meal => meal.id === state.editingMealId);
+  if (dialog !== mealDialog || !previous || !current) return;
+
+  const conflicts = [];
+  for (const [input, field] of [[mealNameInput, "name"], [mealNotesInput, "notes"]]) {
+    if (input.value.trim() === previous[field]) {
+      input.value = current[field];
+    } else if (previous[field] !== current[field] && input.value.trim() !== current[field]) {
+      conflicts.push(`Saved ${field}: "${current[field] || "(empty)"}".`);
+    }
+  }
+  if (conflicts.length) throw new Error(`${message} ${conflicts.join(" ")}`);
 }
 
 async function responseErrorMessage(response, fallback) {
@@ -438,28 +572,23 @@ function openDeleteMealDialog(mealId) {
     return;
   }
 
+  setSaveError(deleteMealDialog);
   state.pendingDeleteMealId = mealId;
   deleteMealMessage.textContent = `Delete "${meal.name}"?`;
   deleteMealDialog.showModal();
 }
 
 async function deleteMeal(mealId) {
-  const previousMeals = state.meals;
-  const previousAssignments = { ...state.assignments };
-  state.meals = state.meals.filter(item => item.id !== mealId);
-  Object.keys(state.assignments).forEach(slotKey => {
-    setSlotMealIds(slotKey, getAssignedMealIds(slotKey).filter(id => id !== mealId));
-  });
-
-  if (state.expandedMealId === mealId) {
-    state.expandedMealId = null;
+  if (!state.meals.some(meal => meal.id === mealId)) {
+    return true;
   }
 
-  if (!await saveData("Meal deleted")) {
-    state.meals = previousMeals;
-    state.assignments = previousAssignments;
-    render();
+  const meals = state.meals.filter(item => item.id !== mealId);
+  const assignments = { ...state.assignments };
+  for (const slotKey of Object.keys(assignments)) {
+    setSlotMealIds(assignments, slotKey, getAssignedMealIds(slotKey).filter(id => id !== mealId));
   }
+  return saveData(deleteMealDialog, { meals, assignments }, "Meal deleted");
 }
 
 function appendHeader(text) {
@@ -469,34 +598,42 @@ function appendHeader(text) {
   plannerGrid.append(header);
 }
 
-function getAssignedMealIds(slotKey) {
-  const value = state.assignments[slotKey];
+function getAssignedMealIds(slotKey, assignments = state.assignments) {
+  const value = assignments[slotKey];
   const ids = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
   return [...new Set(ids.filter(id => typeof id === "string" && id))].slice(0, 2);
 }
 
-function setSlotMealIds(slotKey, ids) {
+function setSlotMealIds(assignments, slotKey, ids) {
   if (ids.length === 0) {
-    delete state.assignments[slotKey];
+    delete assignments[slotKey];
   } else {
-    state.assignments[slotKey] = ids.length === 1 ? ids[0] : ids.slice(0, 2);
+    assignments[slotKey] = ids.length === 1 ? ids[0] : ids.slice(0, 2);
   }
 }
 
 async function updateSlotMeals(slotKey, ids, message) {
-  if (state.assignmentSaving) {
+  if (state.saving) {
     return;
   }
 
-  const previousIds = getAssignedMealIds(slotKey);
+  const originalIds = getAssignedMealIds(slotKey);
+  const buildChanges = planner => {
+    const assignments = { ...planner.assignments };
+    setSlotMealIds(assignments, slotKey, ids);
+    return { meals: planner.meals, assignments };
+  };
+  const rebase = latest => {
+    const currentIds = getAssignedMealIds(slotKey, latest.assignments);
+    const sameSlot = originalIds.length === currentIds.length
+      && originalIds.every((id, index) => id === currentIds[index]);
+    const validMeals = ids.every(id => latest.meals.some(meal => meal.id === id));
+    return sameSlot && validMeals ? buildChanges(latest) : null;
+  };
+
   state.assignmentSaving = true;
-  setSlotMealIds(slotKey, ids);
   renderAssignDialog();
-  const saved = await saveData(message);
-  if (!saved) {
-    setSlotMealIds(slotKey, previousIds);
-    render();
-  } else {
+  if (await saveData(assignDialog, buildChanges(state), message, rebase)) {
     state.mealChoiceId = null;
     mealPickerInput.value = "";
     closeMealOptions();
@@ -682,6 +819,7 @@ function renderAssignDialog() {
 }
 
 function openAssignDialog(slot) {
+  setSaveError(assignDialog);
   state.selectedSlot = slot;
   assignSlotLabel.textContent = `${slot.day}, ${formatDate(slot.date)} - ${slot.mealType}`;
   state.mealChoiceId = null;
@@ -773,4 +911,9 @@ function showToast(message) {
   toastTimer = setTimeout(() => toast.classList.remove("visible"), 2400);
 }
 
-loadData();
+void syncPlanner();
+window.setInterval(syncPlanner, SYNC_INTERVAL_MS);
+window.addEventListener("focus", syncPlanner);
+window.addEventListener("pageshow", syncPlanner);
+window.addEventListener("online", syncPlanner);
+document.addEventListener("visibilitychange", syncPlanner);

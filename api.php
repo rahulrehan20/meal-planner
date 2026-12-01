@@ -10,18 +10,21 @@ header('Expires: 0');
 $dataDir = __DIR__ . DIRECTORY_SEPARATOR . 'data';
 $dataFile = $dataDir . DIRECTORY_SEPARATOR . 'meal-planner.json';
 
-if (!is_dir($dataDir)) {
-    mkdir($dataDir, 0775, true);
-}
-
-if (!file_exists($dataFile)) {
-    file_put_contents($dataFile, json_encode(defaultData(), JSON_PRETTY_PRINT));
-}
-
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
 if ($method === 'GET') {
-    echo readData($dataFile);
+    try {
+        $data = readData($dataFile);
+        $etag = '"' . $data['revision'] . '"';
+        header('ETag: ' . $etag);
+        if (($_SERVER['HTTP_IF_NONE_MATCH'] ?? '') === $etag) {
+            http_response_code(304);
+            exit;
+        }
+        echo json_encode($data, JSON_THROW_ON_ERROR);
+    } catch (RuntimeException | JsonException $error) {
+        plannerFail(500, 'Unable to load saved planner data. Refresh to try again.');
+    }
     exit;
 }
 
@@ -36,28 +39,33 @@ if ($method === 'POST') {
         exit;
     }
 
-    if (!isset($payload['meals'], $payload['assignments']) || !is_array($payload['meals']) || !is_array($payload['assignments'])) home_fail(400,'Invalid planner data.');
+    $revision = $payload['revision'] ?? null;
+    if (!is_string($revision) || preg_match('/^[a-f0-9]{64}$/D', $revision) !== 1) {
+        plannerFail(428, 'This tab needs the latest planner. Copy any unsaved text before refreshing.');
+    }
+
+    if (!isset($payload['meals'], $payload['assignments']) || !is_array($payload['meals']) || !is_array($payload['assignments'])) plannerFail(400,'Invalid planner data.');
     foreach ($payload['meals'] as $meal) {
-        if (!is_array($meal)) home_fail(400,'Invalid meal.');
-        foreach (['id','name','notes','createdAt'] as $key) if (isset($meal[$key]) && !is_scalar($meal[$key])) home_fail(400,'Invalid meal field.');
+        if (!is_array($meal)) plannerFail(400,'Invalid meal.');
+        foreach (['id','name','notes','createdAt'] as $key) if (isset($meal[$key]) && !is_scalar($meal[$key])) plannerFail(400,'Invalid meal field.');
     }
     foreach ($payload['assignments'] as $value) {
         if (is_string($value)) {
             continue;
         }
         if (!is_array($value) || count($value) > 2) {
-            home_fail(400, 'Invalid assignment.');
+            plannerFail(400, 'Invalid assignment.');
         }
         foreach ($value as $mealId) {
             if (!is_string($mealId)) {
-                home_fail(400, 'Invalid assignment.');
+                plannerFail(400, 'Invalid assignment.');
             }
         }
     }
-    if (count($payload['meals'] ?? [])>500 || count($payload['assignments'] ?? [])>10000) home_fail(400,'Planner is too large.');
+    if (count($payload['meals'] ?? [])>500 || count($payload['assignments'] ?? [])>10000) plannerFail(400,'Planner is too large.');
     $meals = normalizeMeals($payload['meals'] ?? []);
     if (hasDuplicateMealNames($meals)) {
-        home_fail(409, 'This meal is already saved.');
+        plannerFail(409, 'This meal is already saved.');
     }
     $data = [
         'meals' => $meals,
@@ -65,42 +73,90 @@ if ($method === 'POST') {
         'updatedAt' => gmdate('c'),
     ];
 
-    $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-    if ($json === false || file_put_contents($dataFile, $json, LOCK_EX) === false) {
-        http_response_code(500);
-        echo json_encode(['error' => 'Unable to save meal planner data.']);
-        exit;
+    try {
+        saveData($dataDir, $dataFile, $revision, $data);
+    } catch (RuntimeException | JsonException $error) {
+        plannerFail(500, 'Unable to save meal planner data. Please try again.');
     }
-
-    echo $json;
     exit;
 }
 
-http_response_code(405);
-echo json_encode(['error' => 'Method not allowed.']);
+plannerFail(405, 'Method not allowed.');
 
-function defaultData(): array
+function plannerFail(int $status, string $message): never
 {
-    return [
-        'meals' => [],
-        'assignments' => new stdClass(),
-        'updatedAt' => gmdate('c'),
-    ];
+    http_response_code($status);
+    echo json_encode(['error' => $message]);
+    exit;
 }
 
-function readData(string $dataFile): string
+function readData(string $dataFile): array
 {
-    $json = file_get_contents($dataFile);
-    if ($json === false || trim($json) === '') {
-        return json_encode(defaultData(), JSON_PRETTY_PRINT);
+    if (file_exists($dataFile)) {
+        $json = file_get_contents($dataFile);
+        if ($json === false) {
+            throw new RuntimeException('Cannot read planner data');
+        }
+    } else {
+        $json = '{"meals":[],"assignments":{}}';
     }
 
-    json_decode($json, true);
-    if (json_last_error() !== JSON_ERROR_NONE) {
-        return json_encode(defaultData(), JSON_PRETTY_PRINT);
+    $data = json_decode($json, false, 512, JSON_THROW_ON_ERROR);
+    if (!is_object($data) || !is_array($data->meals ?? null)
+        || !(is_object($data->assignments ?? null) || ($data->assignments ?? null) === [])) {
+        throw new RuntimeException('Invalid saved planner data');
     }
+    $result = (array)$data;
+    $result['assignments'] = (object)$data->assignments;
+    $result['revision'] = hash('sha256', $json);
+    return $result;
+}
 
-    return $json;
+function saveData(string $dataDir, string $dataFile, string $revision, array $data): void
+{
+    if (!is_dir($dataDir) && !@mkdir($dataDir, 0775, true) && !is_dir($dataDir)) {
+        throw new RuntimeException('Cannot create planner data directory');
+    }
+    // Keep the lock separate so it remains valid when the data file is replaced.
+    $lock = fopen($dataDir . '/.planner.lock', 'c');
+    if ($lock === false) {
+        throw new RuntimeException('Cannot open planner lock');
+    }
+    $temporary = null;
+
+    try {
+        if (!flock($lock, LOCK_EX)) {
+            throw new RuntimeException('Cannot lock planner data');
+        }
+        $current = readData($dataFile);
+        if ($revision !== $current['revision']) {
+            http_response_code(409);
+            echo json_encode([
+                'error' => 'The planner changed in another tab or device. Review the latest entries and try again.',
+                'current' => $current,
+            ], JSON_THROW_ON_ERROR);
+            return;
+        }
+
+        $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        $temporary = tempnam($dataDir, '.planner-');
+        if ($temporary === false || dirname($temporary) !== $dataDir
+            || file_put_contents($temporary, $json) !== strlen($json)) {
+            throw new RuntimeException('Cannot write planner data');
+        }
+        $mode = file_exists($dataFile) ? fileperms($dataFile) & 0777 : 0664;
+        if (!chmod($temporary, $mode) || !rename($temporary, $dataFile)) {
+            throw new RuntimeException('Cannot replace planner data');
+        }
+        $temporary = null;
+        $data['revision'] = hash('sha256', $json);
+        echo json_encode($data, JSON_THROW_ON_ERROR);
+    } finally {
+        if (is_string($temporary)) {
+            unlink($temporary);
+        }
+        fclose($lock);
+    }
 }
 
 function normalizeMeals(mixed $meals): array
