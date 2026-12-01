@@ -1,9 +1,13 @@
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MEAL_TYPES = ["Breakfast", "Lunch", "Dinner"];
 const SYNC_INTERVAL_MS = 10_000;
+const SAVE_TIMEOUT_MS = 8_000;
+const saveRequests = new WeakMap();
 
 const state = {
   weekStart: startOfWeek(new Date()),
+  calendarDay: toDateKey(new Date()),
+  currentWeekStart: startOfWeek(new Date()),
   meals: [],
   assignments: {},
   revision: null,
@@ -16,6 +20,9 @@ const state = {
   pendingDeleteMealId: null,
   assignmentSaving: false,
   mealSaving: false,
+  newMeal: null,
+  lastDeletion: null,
+  undoingDeletionId: null,
 };
 
 const plannerGrid = document.querySelector("#plannerGrid");
@@ -48,8 +55,13 @@ const addToSlotButton = document.querySelector("#addToSlotButton");
 const deleteMealDialog = document.querySelector("#deleteMealDialog");
 const deleteMealForm = document.querySelector("#deleteMealForm");
 const deleteMealMessage = document.querySelector("#deleteMealMessage");
+const undoDeleteButton = document.querySelector("#undoDeleteButton");
+const undoDeleteDialog = document.querySelector("#undoDeleteDialog");
+const undoDeleteForm = document.querySelector("#undoDeleteForm");
+const undoDeleteMessage = document.querySelector("#undoDeleteMessage");
 
-const editDialogs = [mealDialog, assignDialog, deleteMealDialog];
+
+const editDialogs = [mealDialog, assignDialog, deleteMealDialog, undoDeleteDialog];
 for (const dialog of editDialogs) {
   dialog.addEventListener("close", syncPlanner);
   dialog.addEventListener("cancel", event => {
@@ -66,6 +78,8 @@ function setSaveError(dialog, message = "") {
 
 document.querySelector("#addMealButton").addEventListener("click", () => {
   state.editingMealId = null;
+  state.newMeal = { id: createMealId(), createdAt: new Date().toISOString() };
+  saveRequests.delete(mealDialog);
   mealForm.reset();
   setSaveError(mealDialog);
   mealDialogTitle.textContent = "Add Meal";
@@ -82,6 +96,7 @@ function openEditMealDialog(mealId) {
   }
 
   state.editingMealId = mealId;
+  saveRequests.delete(mealDialog);
   mealForm.reset();
   setSaveError(mealDialog);
   mealNameInput.value = meal.name;
@@ -193,10 +208,10 @@ mealForm.addEventListener("submit", async event => {
 
   const previousMeal = editingIndex >= 0 ? state.meals[editingIndex] : null;
   const meal = {
-    id: previousMeal?.id || createMealId(),
+    id: (previousMeal ?? state.newMeal).id,
     name,
     notes,
-    createdAt: previousMeal?.createdAt || new Date().toISOString(),
+    createdAt: (previousMeal ?? state.newMeal).createdAt,
   };
   const meals = [...state.meals];
   if (editingIndex >= 0) {
@@ -206,10 +221,15 @@ mealForm.addEventListener("submit", async event => {
   }
   state.mealSaving = true;
   saveMealButton.disabled = true;
+  mealNameInput.readOnly = mealNotesInput.readOnly = true;
+  const label = saveMealButton.textContent;
+  saveMealButton.textContent = "Saving…";
   const saved = await saveData(mealDialog, { meals, assignments: state.assignments },
     previousMeal ? "Meal updated" : "Meal saved",
     latest => rebaseMeal(meal, previousMeal, latest));
   state.mealSaving = false;
+  mealNameInput.readOnly = mealNotesInput.readOnly = false;
+  saveMealButton.textContent = label;
   if (saved) {
     mealDialog.close();
   } else {
@@ -259,6 +279,49 @@ deleteMealForm.addEventListener("submit", async event => {
   }
 });
 
+undoDeleteButton.addEventListener("click", () => {
+  const deletion = state.lastDeletion;
+  if (!deletion) return;
+  state.undoingDeletionId = deletion.id;
+  saveRequests.delete(undoDeleteDialog);
+  undoDeleteMessage.textContent = `Restore "${deletion.names.join(", ")}" and its meal slots where possible. Slots edited since the deletion will keep their latest entries.`;
+  setSaveError(undoDeleteDialog);
+  undoDeleteDialog.showModal();
+});
+
+undoDeleteForm.addEventListener("submit", async event => {
+  if (state.saving) {
+    event.preventDefault();
+    return;
+  }
+  if (event.submitter?.value === "cancel") return;
+
+  event.preventDefault();
+  const id = state.undoingDeletionId;
+  const button = event.submitter;
+  if (button) button.disabled = true;
+  const saved = await saveData(undoDeleteDialog, { undoDeletion: id }, receipt => {
+    const restored = receipt?.restoredSlots ?? 0;
+    const skipped = receipt?.skippedSlots ?? 0;
+    return `Meal restored. Restored ${restored} meal ${restored === 1 ? "slot" : "slots"}.`
+      + (skipped ? ` Kept ${skipped} changed ${skipped === 1 ? "slot" : "slots"}.` : "");
+  }, latest => latest.lastDeletion?.id === id ? { undoDeletion: id } : null);
+  if (button) button.disabled = false;
+  if (saved) undoDeleteDialog.close();
+});
+
+function refreshCalendar() {
+  const now = new Date();
+  const day = toDateKey(now);
+  if (day === state.calendarDay) return;
+
+  const followedCurrentWeek = toDateKey(state.weekStart) === toDateKey(state.currentWeekStart);
+  state.calendarDay = day;
+  state.currentWeekStart = startOfWeek(now);
+  if (followedCurrentWeek) state.weekStart = state.currentWeekStart;
+  render();
+}
+
 let syncing = false;
 
 function canSync() {
@@ -272,9 +335,10 @@ function setSyncStatus(message = "") {
 }
 
 async function syncPlanner() {
-  if (syncing || !canSync()) {
-    return;
-  }
+  if (!canSync()) return;
+  refreshCalendar();
+  if (syncing) return;
+
   syncing = true;
   const revision = state.revision;
   try {
@@ -317,7 +381,44 @@ function applySavedData(data) {
   state.meals = data.meals;
   state.assignments = data.assignments;
   state.revision = data.revision;
+  state.lastDeletion = data.lastDeletion ?? null;
   render();
+}
+
+class UnconfirmedSave extends Error {}
+
+async function postSave(payload) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), SAVE_TIMEOUT_MS);
+    try {
+      const response = await fetch("api.php", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: abort.signal,
+      });
+      if ([502, 503, 504].includes(response.status)) {
+        throw new Error("Planner unavailable");
+      }
+      let data;
+      try {
+        data = await response.json();
+      } catch (error) {
+        if (response.ok) throw error;
+      }
+      if (response.ok && typeof data?.revision !== "string") {
+        throw new Error("Invalid save acknowledgement");
+      }
+      return { response, data };
+    } catch {
+      if (attempt === 1) {
+        throw new UnconfirmedSave("Could not confirm the save. Your edit is still open. Retry when connected.");
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 async function saveData(dialog, changes, message, rebase) {
@@ -328,45 +429,46 @@ async function saveData(dialog, changes, message, rebase) {
   }
 
   state.saving = true;
+  const draft = JSON.stringify(changes);
+  const pending = saveRequests.get(dialog);
+  let payload = pending?.draft === draft ? pending.payload
+    : { ...changes, revision: state.revision, requestId: createMealId() };
+  let latestBeforeRetry = null;
   try {
-    let revision = state.revision;
-    let proposal = changes;
-    let lastConflict = null;
     for (let attempt = 0; ; attempt++) {
-      const response = await fetch("api.php", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...proposal, revision }),
-      });
+      saveRequests.set(dialog, { draft, payload });
+      const { response, data } = await postSave(payload);
 
-      if (response.status === 409) {
-        const result = await response.json();
-        if (result.current) {
-          const latest = result.current;
-          const rebased = attempt < 2 ? rebase?.(latest) : null;
-          if (rebased) {
-            lastConflict = latest;
-            revision = latest.revision;
-            proposal = rebased;
-            continue;
-          }
-          applySaveConflict(dialog, latest, result.error);
-        } else if (lastConflict) {
-          applySaveConflict(dialog, lastConflict, result.error);
+      if (response.status === 409 && data?.current) {
+        const latest = data.current;
+        const rebased = attempt < 2 ? rebase?.(latest) : null;
+        if (rebased) {
+          latestBeforeRetry = latest;
+          payload = { ...rebased, revision: latest.revision, requestId: createMealId() };
+          continue;
         }
-        throw new Error(result.error || "Review the latest planner before retrying your edit.");
+        if (payload.undoDeletion || dialog === deleteMealDialog) {
+          applySavedData(latest);
+          if (dialog === deleteMealDialog) updateDeleteMessage(state.pendingDeleteMealId);
+        } else {
+          applySaveConflict(dialog, latest, data.error);
+        }
       }
       if (!response.ok) {
-        throw new Error(await responseErrorMessage(response, "Save failed"));
+        if (response.status === 409 && !data?.current && latestBeforeRetry) {
+          applySaveConflict(dialog, latestBeforeRetry, data?.error);
+        }
+        throw new Error(data?.error || `Save failed: ${response.status}`);
       }
 
-      applySavedData(await response.json());
+      saveRequests.delete(dialog);
+      applySavedData(data);
       setSyncStatus();
-      break;
+      showToast(typeof message === "function" ? message(data.receipt) : message);
+      return true;
     }
-    showToast(message);
-    return true;
   } catch (error) {
+    if (!(error instanceof UnconfirmedSave)) saveRequests.delete(dialog);
     setSaveError(dialog, error.message || "Could not save. Please try again.");
     return false;
   } finally {
@@ -427,6 +529,7 @@ function render() {
   renderWeekHeader();
   renderPlanner();
   renderMeals();
+  undoDeleteButton.hidden = !state.lastDeletion;
 }
 
 function renderWeekHeader() {
@@ -573,9 +676,22 @@ function openDeleteMealDialog(mealId) {
   }
 
   setSaveError(deleteMealDialog);
+  saveRequests.delete(deleteMealDialog);
   state.pendingDeleteMealId = mealId;
-  deleteMealMessage.textContent = `Delete "${meal.name}"?`;
+  updateDeleteMessage(mealId);
   deleteMealDialog.showModal();
+}
+
+function updateDeleteMessage(mealId) {
+  const meal = state.meals.find(item => item.id === mealId);
+  const button = deleteMealForm.querySelector('[value="delete"]');
+  button.disabled = !meal;
+  if (!meal) {
+    deleteMealMessage.textContent = "This meal is already deleted.";
+    return;
+  }
+  const count = Object.keys(state.assignments).filter(slot => getAssignedMealIds(slot).includes(mealId)).length;
+  deleteMealMessage.textContent = `Delete "${meal.name}"? This will also remove it from ${count} meal ${count === 1 ? "slot" : "slots"} across all weeks.`;
 }
 
 async function deleteMeal(mealId) {
@@ -819,6 +935,7 @@ function renderAssignDialog() {
 }
 
 function openAssignDialog(slot) {
+  saveRequests.delete(assignDialog);
   setSaveError(assignDialog);
   state.selectedSlot = slot;
   assignSlotLabel.textContent = `${slot.day}, ${formatDate(slot.date)} - ${slot.mealType}`;

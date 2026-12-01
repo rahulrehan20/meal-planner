@@ -12,6 +12,7 @@ A small shared weekly meal planner that runs with plain HTML, CSS, JavaScript, a
 - Shared data is saved in `data/meal-planner.json`.
 - Open planners check for updates every 10 seconds while visible and when you return to the tab.
 - Changes to different slots save together. If another device edits the same slot, the dialog shows the latest saved meals and keeps your selection available so you can review and retry.
+- Deleting a meal shows how many slots it affects. **Undo last deletion** restores the meal and any affected slots that have stayed the same since deletion.
 
 ## Run Locally
 
@@ -58,6 +59,12 @@ data/meal-planner.json
 ```
 
 Keep this folder writable by the user running PHP. If saving fails, check folder permissions and restart the PHP server.
+
+An owner-only recovery copy of the file before the most recent save is stored in `data/.planner-previous.php`. Its JSON starts on the second line.
+
+## Tests
+
+Run `python3 -m unittest discover -s tests` with PHP CLI installed. The tests use temporary planner files.
 
 ## Notes
 

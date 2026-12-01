@@ -46,6 +46,7 @@
           <h2>Meals</h2>
           <span id="mealCount">0 saved</span>
         </div>
+        <button class="button ghost" id="undoDeleteButton" type="button" hidden>Undo last deletion</button>
         <div class="meal-list" id="mealList"></div>
       </section>
     </main>
@@ -116,8 +117,22 @@
       </form>
     </dialog>
 
+    <dialog class="modal" id="undoDeleteDialog">
+      <form method="dialog" class="modal-panel" id="undoDeleteForm">
+        <div class="modal-header">
+          <h2>Undo meal deletion</h2>
+        </div>
+        <p class="modal-copy" id="undoDeleteMessage"></p>
+        <p class="field-warning save-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="button ghost" value="cancel" type="submit">Cancel</button>
+          <button class="button" value="restore" type="submit">Restore meal</button>
+        </div>
+      </form>
+    </dialog>
+
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-    <script src="app.js?v=20261201-2"></script>
+    <script src="app.js?v=20261201-3"></script>
   </body>
 </html>

@@ -21,7 +21,7 @@ if ($method === 'GET') {
             http_response_code(304);
             exit;
         }
-        echo json_encode($data, JSON_THROW_ON_ERROR);
+        sendPlanner($data);
     } catch (RuntimeException | JsonException $error) {
         plannerFail(500, 'Unable to load saved planner data. Refresh to try again.');
     }
@@ -44,37 +44,19 @@ if ($method === 'POST') {
         plannerFail(428, 'This tab needs the latest planner. Copy any unsaved text before refreshing.');
     }
 
-    if (!isset($payload['meals'], $payload['assignments']) || !is_array($payload['meals']) || !is_array($payload['assignments'])) plannerFail(400,'Invalid planner data.');
-    foreach ($payload['meals'] as $meal) {
-        if (!is_array($meal)) plannerFail(400,'Invalid meal.');
-        foreach (['id','name','notes','createdAt'] as $key) if (isset($meal[$key]) && !is_scalar($meal[$key])) plannerFail(400,'Invalid meal field.');
-    }
-    foreach ($payload['assignments'] as $value) {
-        if (is_string($value)) {
-            continue;
-        }
-        if (!is_array($value) || count($value) > 2) {
-            plannerFail(400, 'Invalid assignment.');
-        }
-        foreach ($value as $mealId) {
-            if (!is_string($mealId)) {
-                plannerFail(400, 'Invalid assignment.');
-            }
+    $requestId = $payload['requestId'] ?? null;
+    $undoId = $payload['undoDeletion'] ?? null;
+    foreach ([$requestId, $undoId] as $id) {
+        if ($id !== null && (!is_string($id) || preg_match('/^[a-zA-Z0-9-]{16,80}$/D', $id) !== 1)) {
+            plannerFail(400, 'Invalid save identifier.');
         }
     }
-    if (count($payload['meals'] ?? [])>500 || count($payload['assignments'] ?? [])>10000) plannerFail(400,'Planner is too large.');
-    $meals = normalizeMeals($payload['meals'] ?? []);
-    if (hasDuplicateMealNames($meals)) {
-        plannerFail(409, 'This meal is already saved.');
-    }
-    $data = [
-        'meals' => $meals,
-        'assignments' => normalizeAssignments($payload['assignments'] ?? []),
-        'updatedAt' => gmdate('c'),
-    ];
-
     try {
-        saveData($dataDir, $dataFile, $revision, $data);
+        saveData($dataDir, $dataFile, $revision, $payload, $requestId, $undoId);
+    } catch (InvalidArgumentException $error) {
+        plannerFail(400, $error->getMessage());
+    } catch (DomainException $error) {
+        plannerFail(409, $error->getMessage());
     } catch (RuntimeException | JsonException $error) {
         plannerFail(500, 'Unable to save meal planner data. Please try again.');
     }
@@ -90,13 +72,15 @@ function plannerFail(int $status, string $message): never
     exit;
 }
 
-function readData(string $dataFile): array
+function readData(string $dataFile, ?string &$raw = null): array
 {
     if (file_exists($dataFile)) {
         $json = file_get_contents($dataFile);
         if ($json === false) {
             throw new RuntimeException('Cannot read planner data');
         }
+    } elseif (is_file(dirname($dataFile) . '/.planner-previous.php')) {
+        throw new RuntimeException('Planner data is missing but a previous version exists');
     } else {
         $json = '{"meals":[],"assignments":{}}';
     }
@@ -106,14 +90,40 @@ function readData(string $dataFile): array
         || !(is_object($data->assignments ?? null) || ($data->assignments ?? null) === [])) {
         throw new RuntimeException('Invalid saved planner data');
     }
+    $raw = $json;
     $result = (array)$data;
     $result['assignments'] = (object)$data->assignments;
     $result['revision'] = hash('sha256', $json);
     return $result;
 }
 
-function saveData(string $dataDir, string $dataFile, string $revision, array $data): void
+function publicPlanner(array $data): array
 {
+    unset($data['recentSaves']);
+    $deletion = $data['lastDeletion'] ?? null;
+    if ($deletion) {
+        $data['lastDeletion'] = [
+            'id' => $deletion->id,
+            'names' => array_column($deletion->meals, 'name'),
+            'slotCount' => count((array)$deletion->slots),
+        ];
+    }
+    return $data;
+}
+
+function sendPlanner(array $data, ?object $receipt = null): void
+{
+    $response = publicPlanner($data);
+    if ($receipt !== null) {
+        $response['receipt'] = $receipt;
+    }
+    echo json_encode($response, JSON_THROW_ON_ERROR);
+}
+
+function saveData(
+    string $dataDir, string $dataFile, string $revision, array $payload,
+    ?string $requestId, ?string $undoId
+): void {
     if (!is_dir($dataDir) && !@mkdir($dataDir, 0775, true) && !is_dir($dataDir)) {
         throw new RuntimeException('Cannot create planner data directory');
     }
@@ -122,69 +132,169 @@ function saveData(string $dataDir, string $dataFile, string $revision, array $da
     if ($lock === false) {
         throw new RuntimeException('Cannot open planner lock');
     }
-    $temporary = null;
 
     try {
         if (!flock($lock, LOCK_EX)) {
             throw new RuntimeException('Cannot lock planner data');
         }
-        $current = readData($dataFile);
+        $current = readData($dataFile, $raw);
+        $recent = (array)($current['recentSaves'] ?? []);
+        $fingerprint = hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR));
+        if ($requestId !== null && isset($recent[$requestId])) {
+            $receipt = $recent[$requestId];
+            if ($receipt->fingerprint !== $fingerprint) {
+                throw new DomainException('This save identifier has already been used.');
+            }
+            sendPlanner($current, $receipt->result);
+            return;
+        }
         if ($revision !== $current['revision']) {
             http_response_code(409);
             echo json_encode([
                 'error' => 'The planner changed in another tab or device. Review the latest entries and try again.',
-                'current' => $current,
+                'current' => publicPlanner($current),
             ], JSON_THROW_ON_ERROR);
             return;
         }
 
+        $deletion = $current['lastDeletion'] ?? null;
+        $result = (object)[];
+        if ($undoId !== null) {
+            [$data, $result] = restoreDeletion($current, $undoId);
+            $deletion = null;
+        } else {
+            $data = validatePlanner($payload);
+            $deletion = recordDeletion($current, $data) ?? $deletion;
+        }
+        if ($requestId !== null) {
+            $recent[$requestId] = (object)['fingerprint' => $fingerprint, 'result' => $result];
+        }
+        $data['recentSaves'] = (object)array_slice($recent, -64, null, true);
+        $data['lastDeletion'] = $deletion;
+        $data['updatedAt'] = gmdate('c');
         $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-        $temporary = tempnam($dataDir, '.planner-');
-        if ($temporary === false || dirname($temporary) !== $dataDir
-            || file_put_contents($temporary, $json) !== strlen($json)) {
-            throw new RuntimeException('Cannot write planner data');
+        if (is_file($dataFile)) {
+            // The web server also blocks data files in production. The PHP guard
+            // keeps this recovery file private with the local development server.
+            writePlannerFile($dataDir . '/.planner-previous.php',
+                "<?php http_response_code(404); __halt_compiler();\n" . $raw, 0600);
         }
-        $mode = file_exists($dataFile) ? fileperms($dataFile) & 0777 : 0664;
-        if (!chmod($temporary, $mode) || !rename($temporary, $dataFile)) {
-            throw new RuntimeException('Cannot replace planner data');
-        }
-        $temporary = null;
+        $mode = is_file($dataFile) ? fileperms($dataFile) & 0777 : 0664;
+        writePlannerFile($dataFile, $json, $mode);
         $data['revision'] = hash('sha256', $json);
-        echo json_encode($data, JSON_THROW_ON_ERROR);
+        sendPlanner($data, $result);
     } finally {
-        if (is_string($temporary)) {
-            unlink($temporary);
-        }
         fclose($lock);
     }
 }
 
-function normalizeMeals(mixed $meals): array
+function writePlannerFile(string $destination, string $contents, int $mode): void
 {
-    if (!is_array($meals)) {
-        return [];
+    $directory = dirname($destination);
+    $temporary = tempnam($directory, '.planner-');
+    try {
+        if ($temporary === false || dirname($temporary) !== $directory
+            || file_put_contents($temporary, $contents) !== strlen($contents)
+            || !chmod($temporary, $mode) || !rename($temporary, $destination)) {
+            throw new RuntimeException('Cannot write planner data');
+        }
+        $temporary = null;
+    } finally {
+        if (is_string($temporary)) {
+            unlink($temporary);
+        }
     }
+}
 
+function validatePlanner(array $payload): array
+{
+    $meals = $payload['meals'] ?? null;
+    $assignments = $payload['assignments'] ?? null;
+    if (!is_array($meals) || !array_is_list($meals) || !is_array($assignments)) {
+        throw new InvalidArgumentException('Invalid planner data.');
+    }
+    if (count($meals) > 500 || count($assignments) > 10000) {
+        throw new InvalidArgumentException('Planner is too large.');
+    }
+    $meals = normalizeMeals($meals);
+    if (hasDuplicateMealNames($meals)) {
+        throw new DomainException('This meal is already saved.');
+    }
+    $ids = array_column($meals, 'id');
+    if (count($ids) !== count(array_unique($ids))) {
+        throw new InvalidArgumentException('Meal IDs must be unique.');
+    }
+    return ['meals' => $meals, 'assignments' => normalizeAssignments($assignments, array_fill_keys($ids, true))];
+}
+
+function recordDeletion(array $current, array $next): ?object
+{
+    $remaining = array_fill_keys(array_column($next['meals'], 'id'), true);
+    $deleted = array_values(array_filter($current['meals'], fn($meal) => !isset($remaining[$meal->id])));
+    if (!$deleted) return null;
+    $ids = array_fill_keys(array_column($deleted, 'id'), true);
+    $slots = [];
+    foreach ($current['assignments'] as $key => $value) {
+        if (array_intersect_key(array_fill_keys((array)$value, true), $ids)) {
+            $slots[$key] = ['before' => $value, 'after' => $next['assignments']->$key ?? null];
+        }
+    }
+    return (object)['id' => bin2hex(random_bytes(16)), 'meals' => $deleted, 'slots' => (object)$slots];
+}
+
+function restoreDeletion(array $current, string $undoId): array
+{
+    $deletion = $current['lastDeletion'] ?? null;
+    if (!$deletion || $deletion->id !== $undoId) {
+        throw new DomainException('This deletion is no longer the latest one. Check the Meals list.');
+    }
+    $meals = array_map(fn($meal) => (array)$meal, [...$current['meals'], ...$deletion->meals]);
+    $assignments = (array)$current['assignments'];
+    $validIds = array_fill_keys(array_column($meals, 'id'), true);
+    $restored = $skipped = 0;
+    foreach ($deletion->slots as $key => $slot) {
+        $unchanged = (array)($assignments[$key] ?? null) === (array)$slot->after;
+        $allMealsExist = !array_diff_key(array_fill_keys((array)$slot->before, true), $validIds);
+        if ($unchanged && $allMealsExist) {
+            if (!array_key_exists($key, $assignments) && count($assignments) >= 10000) {
+                $skipped++;
+                continue;
+            }
+            $assignments[$key] = $slot->before;
+            $restored++;
+        } else {
+            $skipped++;
+        }
+    }
+    $data = validatePlanner(['meals' => $meals, 'assignments' => $assignments]);
+    return [$data, (object)['restoredSlots' => $restored, 'skippedSlots' => $skipped]];
+}
+
+function normalizeMeals(array $meals): array
+{
     $cleanMeals = [];
     foreach ($meals as $meal) {
         if (!is_array($meal)) {
-            continue;
+            throw new InvalidArgumentException('Invalid meal.');
         }
-
-        $id = trim((string)($meal['id'] ?? ''));
-        $name = trim((string)($meal['name'] ?? ''));
-        if ($id === '' || $name === '') {
-            continue;
+        foreach (['id', 'name', 'notes', 'createdAt'] as $key) {
+            if (isset($meal[$key]) && !is_string($meal[$key])) {
+                throw new InvalidArgumentException('Invalid meal field.');
+            }
+        }
+        $id = trim($meal['id'] ?? '');
+        $name = trim($meal['name'] ?? '');
+        if ($id === '' || strlen($id) > 80 || $name === '') {
+            throw new InvalidArgumentException('Each meal needs a valid ID and a name.');
         }
 
         $cleanMeals[] = [
-            'id' => truncateText($id, 80),
+            'id' => $id,
             'name' => truncateText($name, 80),
-            'notes' => truncateText(trim((string)($meal['notes'] ?? '')), 500),
-            'createdAt' => truncateText((string)($meal['createdAt'] ?? gmdate('c')), 40),
+            'notes' => truncateText(trim($meal['notes'] ?? ''), 500),
+            'createdAt' => truncateText($meal['createdAt'] ?? gmdate('c'), 40),
         ];
     }
-
     return $cleanMeals;
 }
 
@@ -202,36 +312,30 @@ function hasDuplicateMealNames(array $meals): bool
     return false;
 }
 
-function normalizeAssignments(mixed $assignments): object
+function normalizeAssignments(array $assignments, array $mealIds): object
 {
-    if (!is_array($assignments)) {
-        return new stdClass();
-    }
-
-    $cleanAssignments = [];
+    $clean = [];
     foreach ($assignments as $slot => $value) {
-        $slotKey = trim((string)$slot);
-        if (preg_match('/^\d{4}-\d{2}-\d{2}:(breakfast|lunch|dinner)$/', $slotKey) !== 1) {
-            continue;
+        if (preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2}):(breakfast|lunch|dinner)$/D',
+            (string)$slot, $parts) !== 1 || !checkdate((int)$parts[2], (int)$parts[3], (int)$parts[1])) {
+            throw new InvalidArgumentException('The planner contains an invalid meal date or slot.');
         }
-
-        $ids = is_array($value) ? $value : [$value];
-        $cleanIds = [];
-        foreach (array_slice($ids, 0, 2) as $id) {
-            $mealId = truncateText(trim((string)$id), 80);
-            if ($mealId !== '' && !in_array($mealId, $cleanIds, true)) {
-                $cleanIds[] = $mealId;
+        $ids = is_string($value) ? [$value] : $value;
+        if (!is_array($ids) || !array_is_list($ids) || count($ids) > 2) {
+            throw new InvalidArgumentException('A slot can hold up to two meals.');
+        }
+        foreach ($ids as $id) {
+            if (!is_string($id) || !isset($mealIds[$id])) {
+                throw new InvalidArgumentException('A slot refers to a meal that is no longer saved.');
             }
         }
 
-        if (count($cleanIds) === 1) {
-            $cleanAssignments[$slotKey] = $cleanIds[0];
-        } elseif (count($cleanIds) === 2) {
-            $cleanAssignments[$slotKey] = $cleanIds;
+        $ids = array_values(array_unique($ids));
+        if ($ids) {
+            $clean[$slot] = count($ids) === 1 ? $ids[0] : $ids;
         }
     }
-
-    return (object)$cleanAssignments;
+    return (object)$clean;
 }
 
 function truncateText(string $value, int $length): string
