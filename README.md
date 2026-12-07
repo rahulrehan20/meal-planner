@@ -1,73 +1,49 @@
 # Meal Planner
 
-A small shared weekly meal planner that runs with plain HTML, CSS, JavaScript, and PHP. It stores data in a JSON file inside this project folder, so devices on the same internal network can see and update the same planner.
+A shared weekly meal planner using HTML, CSS, JavaScript, and PHP. Meals and
+assignments are stored in `data/meal-planner.json`.
 
-## Features
+## Production access
 
-- Weekly planner grid with days as rows and Breakfast, Lunch, Dinner as columns.
-- Current week opens by default.
-- Previous and next buttons move between weeks.
-- Add meals from the `+` button.
-- Click any meal slot to assign or clear a saved meal.
-- Shared data is saved in `data/meal-planner.json`.
-- Open planners check for updates every 10 seconds while visible and when you return to the tab.
-- Changes to different slots save together. If another device edits the same slot, the dialog shows the latest saved meals and keeps your selection available so you can review and retry.
-- Deleting a meal shows how many slots it affects. **Undo last deletion** restores the meal and any affected slots that have stayed the same since deletion.
+The deployment is at `https://server.rahulrehan.com/meal-planner/`.
+Nginx accepts the planner only when the trusted Cloudflare tunnel supplies
+country `IN`. The PIN page gate protects `/`, `index.php`, and old `index.html`
+bookmarks. The data API independently requires a valid remembered-device token
+for both reads and saves. Existing same-origin checks protect saves and login/logout.
 
-## Run Locally
+Successful unlocks set a random 256-bit Secure, HttpOnly, SameSite=Strict cookie,
+scoped to `/meal-planner/`, with a fixed 365-day lifetime. Only a SHA-256 digest
+of the token is stored on the server. Browsers may remove cookies sooner; clearing
+site data, private browsing, expiry, or using **Lock** requires another unlock.
+Lock revokes that browser's server-side token. A remembered device may change IP
+address, but the India-only rule continues to apply.
 
-From this folder:
+Three incorrect PIN attempts from one source IP cause a 300-second lockout,
+starting at the third failure. Requests during the lockout do not extend it.
+The rate limit is server-side, survives reloads and restarts, and is serialized
+to handle concurrent guesses. A different IP and already authenticated devices
+are unaffected. A successful unlock resets the failures for that IP; expiry of
+the lockout restores three attempts. Source keys are HMACs of the canonical IP
+address supplied by nginx, not raw forwarded headers accepted by PHP.
 
-```bash
-php -S 0.0.0.0:8000
-```
+## Private authentication state
 
-Open on the same machine:
+`/var/lib/rahul-security/meal-planner-auth.php` implements authentication.
+`/var/lib/rahul-security/meal-planner-auth/` contains `mpin.hash`, `pepper.key`,
+and `state/auth.sqlite`. These are outside the public web root. The PIN is
+HMAC-peppered and stored using salted Argon2id (64 MiB, four passes, one thread).
+The configured PIN, pepper, cookies, and real request bodies must never be
+committed or logged. Keep authentication credentials and state in private backups.
 
-```text
-http://localhost:8000
-```
+The PHP worker needs read access to the credentials and write access only to the
+authentication state directory and planner data. Nginx denies direct access to
+planner data and dotfiles. PHP requires PDO SQLite and Argon2id support.
 
-Open from another device on your internal network:
+## Data and operations
 
-```text
-http://YOUR_COMPUTER_IP:8000
-```
-
-For example, if this computer's IP is `192.168.1.25`, open:
-
-```text
-http://192.168.1.25:8000
-```
-
-## Find Your IP Address
-
-On Linux:
-
-```bash
-hostname -I
-```
-
-Use the IP address that belongs to your Wi-Fi or LAN network.
-
-## Data File
-
-The app creates this file automatically:
-
-```text
-data/meal-planner.json
-```
-
-Keep this folder writable by the user running PHP. If saving fails, check folder permissions and restart the PHP server.
-
-An owner-only recovery copy of the file before the most recent save is stored in `data/.planner-previous.php`. Its JSON starts on the second line.
-
-## Tests
-
-Run `python3 -m unittest discover -s tests` with PHP CLI installed. The tests use temporary planner files.
-
-## Notes
-
-- The app needs PHP only because browsers cannot write shared data back into a project folder by themselves.
-- Do not open `index.html` directly with `file://` if you want shared data. Use the PHP command above.
-- Everyone using the app has edit access. There is no login or permission system.
+Each save replaces the current JSON contents; there is no edit-history feature.
+Authentication changes do not change the meal/assignment schema.
+If authentication storage is unavailable, access fails closed rather than allowing
+unauthenticated requests. A standalone PHP development server does not reproduce
+the trusted tunnel, country policy, production private paths, or secure-cookie
+requirements; use an isolated deployment with test credentials for development.

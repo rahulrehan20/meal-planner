@@ -341,10 +341,46 @@ h2 {
   margin-top: 24px;
 }
 
+.meal-list-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.meal-list-toggle span {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-soft);
+  color: var(--accent-dark);
+  font-size: 1.15rem;
+}
+
 .section-header {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 12px;
+}
+
+.meal-groups {
+  display: grid;
+  gap: 20px;
+}
+
+.meal-groups h3 {
+  margin: 0 0 8px;
+  color: var(--accent-dark);
+  font-size: 1rem;
 }
 
 .meal-list {
@@ -366,7 +402,8 @@ h2 {
   display: grid;
   gap: 8px;
   min-height: 94px;
-  padding: 14px 42px 14px 14px;
+  padding: 14px 78px 14px 14px;
+  overflow-wrap: anywhere;
 }
 
 .meal-card-open {
@@ -385,6 +422,7 @@ h2 {
   outline-offset: 2px;
 }
 
+.meal-schedule-button,
 .meal-delete-button {
   position: absolute;
   top: 8px;
@@ -402,6 +440,13 @@ h2 {
   font-size: 0.95rem;
   font-weight: 800;
   line-height: 1;
+}
+
+.meal-schedule-button {
+  right: 42px;
+  background: var(--panel-soft);
+  color: var(--accent-dark);
+  font-size: 1.15rem;
 }
 
 .meal-card-notes {
@@ -557,6 +602,66 @@ h2 {
   background: rgba(18, 28, 21, 0.48);
 }
 
+.schedule-dialog {
+  width: min(800px, calc(100% - 20px));
+}
+
+.schedule-dialog .modal-header h2 {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.schedule-dialog .icon-button {
+  flex-shrink: 0;
+}
+
+.schedule-dialog .week-controls {
+  margin: 0;
+  justify-content: space-between;
+  text-align: center;
+}
+
+.schedule-grid.planner-grid {
+  min-width: 0;
+  grid-template-columns: minmax(50px, .7fr) repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--line);
+  border-left: 1px solid var(--line);
+}
+
+.schedule-status {
+  margin: 0;
+  color: var(--accent-dark);
+}
+
+.schedule-status:empty {
+  display: none;
+}
+
+.schedule-slot {
+  gap: 4px;
+  cursor: pointer;
+}
+
+.schedule-action {
+  color: var(--accent-dark);
+  font-weight: 700;
+  font-size: .85rem;
+}
+
+.schedule-slot[aria-disabled="true"] {
+  cursor: default;
+}
+
+.schedule-slot[aria-disabled="true"] .schedule-action {
+  color: var(--muted);
+}
+
+.schedule-slot[aria-disabled="false"]:hover,
+.schedule-slot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .modal-panel {
   display: grid;
   gap: 16px;
@@ -620,6 +725,71 @@ textarea {
 .modal-actions {
   justify-content: flex-end;
   gap: 10px;
+}
+
+.meal-suggestion {
+  position: fixed;
+  z-index: 5;
+  width: min(250px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+
+.meal-suggestion:not([hidden]) {
+  display: grid;
+  gap: 8px;
+}
+
+#suggestionChoices label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+#suggestionChoices input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  accent-color: var(--accent);
+}
+
+.suggestion-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.suggestion-actions[hidden], #suggestionChoices:empty {
+  display: none;
+}
+
+.suggestion-actions button {
+  min-width: 38px;
+  min-height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 1.1rem;
+}
+
+#acceptSuggestion {
+  background: var(--accent);
+  color: white;
+}
+
+.suggestion-actions button:disabled {
+  opacity: .55;
 }
 
 .toast {

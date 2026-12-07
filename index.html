@@ -8,7 +8,8 @@
     <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
     <link rel="manifest" href="site.webmanifest">
-    <link rel="stylesheet" href="styles.css?v=20260930-10">
+    <link rel="stylesheet" href="styles.css?v=20261207-5">
+    <link rel="stylesheet" href="auth.css?v=20261105-1">
   </head>
   <body>
     <main class="app-shell">
@@ -17,9 +18,16 @@
           <p class="eyebrow">Weekly meals</p>
           <h1>Meal Planner</h1>
         </div>
-        <button class="icon-button primary" id="addMealButton" type="button" aria-label="Add meal" title="Add meal">
-          +
-        </button>
+        <div class="planner-actions">
+          <button class="icon-button subtle" id="lockPlannerButton" type="button" aria-label="Lock planner" title="Lock planner">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <rect x="5" y="10" width="14" height="11" rx="2"></rect>
+              <path d="M8 10V7a4 4 0 0 1 8 0v3"></path>
+              <path d="M12 14v3"></path>
+            </svg>
+          </button>
+          <button class="icon-button primary" id="addMealButton" type="button" aria-label="Add meal" title="Add meal">+</button>
+        </div>
       </header>
 
       <section class="week-controls" aria-label="Week navigation">
@@ -43,11 +51,13 @@
 
       <section class="meal-bank" aria-label="Saved meals">
         <div class="section-header">
-          <h2>Meals</h2>
+          <h2><button class="meal-list-toggle" id="mealListToggle" type="button" aria-expanded="false" aria-controls="savedMealsContent">Meals <span aria-hidden="true">+</span></button></h2>
           <span id="mealCount">0 saved</span>
         </div>
-        <button class="button ghost" id="undoDeleteButton" type="button" hidden>Undo last deletion</button>
-        <div class="meal-list" id="mealList"></div>
+        <div id="savedMealsContent" hidden>
+          <button class="button ghost" id="undoDeleteButton" type="button" hidden>Undo last deletion</button>
+          <div class="meal-groups" id="mealList"></div>
+        </div>
       </section>
     </main>
 
@@ -102,6 +112,24 @@
       </form>
     </dialog>
 
+    <dialog class="modal schedule-dialog" id="scheduleDialog" aria-labelledby="scheduleTitle">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h2 id="scheduleTitle"></h2>
+          <button class="icon-button subtle" id="closeSchedule" type="button" aria-label="Close" autofocus>×</button>
+        </div>
+        <p class="modal-copy">Choose a breakfast, lunch, or dinner slot to add this meal.</p>
+        <div class="week-controls" aria-label="Week navigation" role="group">
+          <button class="icon-button" id="schedulePrevious" type="button" aria-label="Previous week">&lt;</button>
+          <strong id="scheduleRange" aria-live="polite"></strong>
+          <button class="icon-button" id="scheduleNext" type="button" aria-label="Next week">&gt;</button>
+        </div>
+        <p class="field-warning save-error" role="alert" hidden></p>
+        <p class="schedule-status" id="scheduleStatus" role="status"></p>
+        <div class="planner-grid schedule-grid" id="scheduleGrid"></div>
+      </div>
+    </dialog>
+
     <dialog class="modal" id="deleteMealDialog">
       <form method="dialog" class="modal-panel" id="deleteMealForm">
         <div class="modal-header">
@@ -131,8 +159,18 @@
       </form>
     </dialog>
 
+    <aside id="mealSuggestion" class="meal-suggestion" aria-label="Meal suggestion" hidden>
+      <strong id="suggestionHeading">Suggested:</strong>
+      <div id="suggestionChoices"></div>
+      <div class="suggestion-actions">
+        <button type="button" id="acceptSuggestion" aria-label="Add selected dishes" title="Add selected dishes">✓</button>
+        <button type="button" id="skipSuggestion" aria-label="Suggest something else" title="Suggest something else">×</button>
+      </div>
+      <p class="field-warning save-error" role="alert" hidden></p>
+    </aside>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-    <script src="app.js?v=20261201-3"></script>
+    <script src="suggestions.js?v=20261207-3"></script>
+    <script src="app.js?v=20261207-7"></script>
   </body>
 </html>

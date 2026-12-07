@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#1f7a53">
+    <title>Unlock Meal Planner</title>
+    <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+    <link rel="manifest" href="site.webmanifest">
+    <link rel="stylesheet" href="styles.css?v=20260930-10">
+    <link rel="stylesheet" href="auth.css?v=20261105-1">
+  </head>
+  <body class="unlock-page">
+    <main class="unlock-card">
+      <p class="eyebrow">Your weekly meals</p>
+      <h1>Meal Planner</h1>
+      <p class="unlock-intro">Enter your PIN to open your planner.</p>
+      <form id="unlockForm">
+        <label for="mpin">4-digit PIN</label>
+        <input id="mpin" name="mpin" type="password" inputmode="numeric" pattern="[0-9]{4}" minlength="4" maxlength="4" autocomplete="current-password" required autofocus aria-describedby="unlockMessage">
+        <p id="unlockMessage" class="unlock-message" role="status" aria-live="polite"></p>
+        <button class="button unlock-button" id="unlockButton" type="submit" disabled>Checking access…</button>
+      </form>
+      <noscript><p>Enable JavaScript to unlock and use the meal planner.</p></noscript>
+    </main>
+    <script src="auth.js?v=20261105-1"></script>
+  </body>
+</html>

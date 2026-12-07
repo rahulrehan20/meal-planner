@@ -1,6 +1,9 @@
 <?php
 declare(strict_types=1);
+const MAX_DISHES_PER_SLOT = 4;
 require_once '/var/lib/rahul-security/bootstrap.php';
+require_once '/var/lib/rahul-security/meal-planner-auth.php';
+meal_auth_require();
 
 header('Content-Type: application/json');
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
@@ -164,6 +167,14 @@ function saveData(
             $deletion = null;
         } else {
             $data = validatePlanner($payload);
+            // Older tabs display only two dishes and can silently drop the rest on edit.
+            if (!isset($payload['slotCapacity'])) {
+                foreach ($current['assignments'] as $slot => $ids) {
+                    if (count((array)$ids) > 2 && ($data['assignments']->$slot ?? null) !== $ids) {
+                        throw new DomainException('Refresh this tab to edit a slot with more than two dishes.');
+                    }
+                }
+            }
             $deletion = recordDeletion($current, $data) ?? $deletion;
         }
         if ($requestId !== null) {
@@ -321,8 +332,8 @@ function normalizeAssignments(array $assignments, array $mealIds): object
             throw new InvalidArgumentException('The planner contains an invalid meal date or slot.');
         }
         $ids = is_string($value) ? [$value] : $value;
-        if (!is_array($ids) || !array_is_list($ids) || count($ids) > 2) {
-            throw new InvalidArgumentException('A slot can hold up to two meals.');
+        if (!is_array($ids) || !array_is_list($ids) || count($ids) > MAX_DISHES_PER_SLOT) {
+            throw new InvalidArgumentException('A slot can hold up to ' . MAX_DISHES_PER_SLOT . ' dishes.');
         }
         foreach ($ids as $id) {
             if (!is_string($id) || !isset($mealIds[$id])) {

@@ -20,8 +20,10 @@ class PlannerTests(unittest.TestCase):
         root = Path(directory.name)
         (root / 'api.php').write_text(API.read_text().replace(
             '/var/lib/rahul-security/bootstrap.php', str(root / 'fixture.php')
-        ))
-        (root / 'fixture.php').write_text('<?php function home_same_origin(): void {}')
+        ).replace('/var/lib/rahul-security/meal-planner-auth.php', str(root / 'fixture.php')))
+        (root / 'fixture.php').write_text(
+            '<?php function home_same_origin(): void {} function meal_auth_require(): void {}'
+        )
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             self.port = listener.getsockname()[1]

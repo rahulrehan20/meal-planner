@@ -1,0 +1,33 @@
+.unlock-page {
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.unlock-card {
+  width: min(100%, 440px);
+  padding: clamp(24px, 5vw, 40px);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.unlock-card h1 { font-size: clamp(2rem, 7vw, 2.7rem); }
+.unlock-intro { margin: 18px 0 28px; color: var(--muted); line-height: 1.5; }
+.unlock-card label { display: block; margin-bottom: 10px; font-weight: 700; }
+.unlock-card input {
+  width: 100%;
+  padding: 15px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font-size: 1.8rem;
+  letter-spacing: .65em;
+  text-align: center;
+}
+.unlock-card input:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.unlock-hint { color: var(--muted); font-size: .88rem; line-height: 1.5; }
+.unlock-message { min-height: 2.8em; color: var(--danger); font-size: .93rem; line-height: 1.4; }
+.unlock-button { width: 100%; min-height: 48px; }
+.unlock-button:disabled { cursor: not-allowed; opacity: .65; }
+.planner-actions { display: flex; align-items: center; gap: 12px; }

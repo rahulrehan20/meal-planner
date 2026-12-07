@@ -1,5 +1,6 @@
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MEAL_TYPES = ["Breakfast", "Lunch", "Dinner"];
+const MAX_DISHES_PER_SLOT = 4;
 const SYNC_INTERVAL_MS = 10_000;
 const SAVE_TIMEOUT_MS = 8_000;
 const saveRequests = new WeakMap();
@@ -29,6 +30,8 @@ const plannerGrid = document.querySelector("#plannerGrid");
 const weekLabel = document.querySelector("#weekLabel");
 const weekRange = document.querySelector("#weekRange");
 const mealList = document.querySelector("#mealList");
+const mealListToggle = document.querySelector("#mealListToggle");
+const savedMealsContent = document.querySelector("#savedMealsContent");
 const mealCount = document.querySelector("#mealCount");
 const toast = document.querySelector("#toast");
 const syncStatus = document.querySelector("#syncStatus");
@@ -52,6 +55,12 @@ const assignedMeals = document.querySelector("#assignedMeals");
 const addToSlotControls = document.querySelector("#addToSlotControls");
 const addToSlotButton = document.querySelector("#addToSlotButton");
 
+const scheduleDialog = document.querySelector("#scheduleDialog");
+const scheduleGrid = document.querySelector("#scheduleGrid");
+const scheduleStatus = document.querySelector("#scheduleStatus");
+let scheduleMealId = null;
+let scheduleWeek;
+
 const deleteMealDialog = document.querySelector("#deleteMealDialog");
 const deleteMealForm = document.querySelector("#deleteMealForm");
 const deleteMealMessage = document.querySelector("#deleteMealMessage");
@@ -61,7 +70,7 @@ const undoDeleteForm = document.querySelector("#undoDeleteForm");
 const undoDeleteMessage = document.querySelector("#undoDeleteMessage");
 
 
-const editDialogs = [mealDialog, assignDialog, deleteMealDialog, undoDeleteDialog];
+const editDialogs = [mealDialog, assignDialog, scheduleDialog, deleteMealDialog, undoDeleteDialog];
 for (const dialog of editDialogs) {
   dialog.addEventListener("close", syncPlanner);
   dialog.addEventListener("cancel", event => {
@@ -254,7 +263,7 @@ assignForm.addEventListener("submit", async event => {
   }
 
   const assignedIds = getAssignedMealIds(slot.key);
-  if (assignedIds.length >= 2 || assignedIds.includes(mealId)) {
+  if (assignedIds.length >= MAX_DISHES_PER_SLOT || assignedIds.includes(mealId)) {
     return;
   }
 
@@ -348,6 +357,10 @@ async function syncPlanner() {
       signal: AbortSignal.timeout?.(8_000),
     });
     const stillCurrent = () => canSync() && revision === state.revision;
+    if (response.status === 401) {
+      if (stillCurrent()) window.location.replace("./");
+      return;
+    }
     if (response.status === 304) {
       if (stillCurrent()) setSyncStatus();
       return;
@@ -395,7 +408,7 @@ async function postSave(payload) {
       const response = await fetch("api.php", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, slotCapacity: MAX_DISHES_PER_SLOT }),
         signal: abort.signal,
       });
       if ([502, 503, 504].includes(response.status)) {
@@ -439,6 +452,9 @@ async function saveData(dialog, changes, message, rebase) {
       saveRequests.set(dialog, { draft, payload });
       const { response, data } = await postSave(payload);
 
+      if (response.status === 401) {
+        throw new Error("Unlock the planner in another tab, then return here and retry your edit.");
+      }
       if (response.status === 409 && data?.current) {
         const latest = data.current;
         const rebased = attempt < 2 ? rebase?.(latest) : null;
@@ -528,6 +544,7 @@ async function responseErrorMessage(response, fallback) {
 function render() {
   renderWeekHeader();
   renderPlanner();
+  mealSuggestions?.plannerRendered();
   renderMeals();
   undoDeleteButton.hidden = !state.lastDeletion;
 }
@@ -543,8 +560,7 @@ function renderWeekHeader() {
 
 function renderPlanner() {
   plannerGrid.innerHTML = "";
-  appendHeader("Day");
-  MEAL_TYPES.forEach(appendHeader);
+  for (const label of ["Day", ...MEAL_TYPES]) appendHeader(label, plannerGrid);
 
   DAYS.forEach((day, dayIndex) => {
     const date = addDays(state.weekStart, dayIndex);
@@ -603,18 +619,62 @@ function renderPlanner() {
   });
 }
 
+function groupMealsByHistory() {
+  const usageByMeal = new Map();
+  const slotTypes = MEAL_TYPES.map(type => type.toLowerCase());
+  for (const key of Object.keys(state.assignments)) {
+    const [day, slot] = key.split(":");
+    const index = slotTypes.indexOf(slot);
+    if (index === -1) continue;
+    const when = day + index;
+    for (const id of getAssignedMealIds(key)) {
+      if (!usageByMeal.has(id)) usageByMeal.set(id, new Map());
+      const byType = usageByMeal.get(id);
+      const usage = byType.get(MEAL_TYPES[index]) ?? { count: 0, latest: "" };
+      usage.count++;
+      if (when > usage.latest) usage.latest = when;
+      byType.set(MEAL_TYPES[index], usage);
+    }
+  }
+
+  const groups = new Map(MEAL_TYPES.map(type => [type, []]));
+  const sorted = [...state.meals].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  for (const meal of sorted) {
+    let group = "No history yet";
+    let best = { count: 0, latest: "" };
+    for (const [type, usage] of usageByMeal.get(meal.id) ?? []) {
+      if (usage.count > best.count || (usage.count === best.count && usage.latest > best.latest)) {
+        best = usage;
+        group = type;
+      }
+    }
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(meal);
+  }
+  return groups;
+}
+
+function setMealsExpanded(expanded) {
+  savedMealsContent.hidden = !expanded;
+  mealListToggle.setAttribute("aria-expanded", String(expanded));
+  mealListToggle.querySelector("span").textContent = expanded ? "−" : "+";
+}
+
+mealListToggle?.addEventListener("click", () => setMealsExpanded(savedMealsContent.hidden));
+
 function renderMeals() {
   mealCount.textContent = `${state.meals.length} saved`;
   mealList.innerHTML = "";
 
-  if (state.meals.length === 0) {
-    return;
-  }
-
-  state.meals
-    .slice()
-    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }))
-    .forEach(meal => {
+  for (const [group, meals] of groupMealsByHistory()) {
+    const section = document.createElement("section");
+    const heading = document.createElement("h3");
+    heading.textContent = group;
+    const list = document.createElement("div");
+    list.className = "meal-list";
+    section.append(heading, list);
+    mealList.append(section);
+    for (const meal of meals) {
       const card = document.createElement("article");
       card.className = `meal-card${state.expandedMealId === meal.id ? " expanded" : ""}`;
       card.dataset.mealId = meal.id;
@@ -624,15 +684,101 @@ function renderMeals() {
           <span class="meal-card-notes">${meal.notes ? linkifyText(meal.notes) : "No notes saved."}</span>
         </div>
         <button class="meal-card-open" type="button" aria-label="Edit ${escapeHtml(meal.name)}"></button>
+        <button class="meal-schedule-button" type="button" aria-label="Schedule ${escapeHtml(meal.name)}" title="Schedule meal">+</button>
         <button class="meal-delete-button" type="button" aria-label="Delete ${escapeHtml(meal.name)}" title="Delete">x</button>
       `;
       card.querySelector(".meal-card-open").addEventListener("click", () => openEditMealDialog(meal.id));
+      card.querySelector(".meal-schedule-button").addEventListener("click", () => openScheduleDialog(meal));
       card.querySelector(".meal-delete-button").addEventListener("click", event => {
         event.stopPropagation();
         openDeleteMealDialog(meal.id);
       });
-      mealList.append(card);
-    });
+      list.append(card);
+    }
+  }
+}
+
+function openScheduleDialog(meal) {
+  scheduleMealId = meal.id;
+  scheduleWeek = state.weekStart;
+  scheduleStatus.textContent = "";
+  saveRequests.delete(scheduleDialog);
+  setSaveError(scheduleDialog);
+  renderSchedule();
+  scheduleDialog.showModal();
+}
+
+function moveScheduleWeek(days) {
+  if (state.saving) return;
+  scheduleWeek = addDays(scheduleWeek, days);
+  scheduleStatus.textContent = "";
+  setSaveError(scheduleDialog);
+  renderSchedule();
+}
+
+document.querySelector("#schedulePrevious").addEventListener("click", () => moveScheduleWeek(-7));
+document.querySelector("#scheduleNext").addEventListener("click", () => moveScheduleWeek(7));
+document.querySelector("#closeSchedule").addEventListener("click", () => {
+  if (!state.saving) scheduleDialog.close();
+});
+scheduleDialog.addEventListener("close", () => {
+  const card = mealList.querySelector(`[data-meal-id="${CSS.escape(scheduleMealId)}"]`);
+  card?.querySelector(".meal-schedule-button")?.focus({ preventScroll: true });
+  scheduleMealId = null;
+});
+
+function renderSchedule() {
+  const meal = state.meals.find(item => item.id === scheduleMealId);
+  document.querySelector("#scheduleTitle").textContent = meal ? `Schedule ${meal.name}` : "Meal no longer available";
+  document.querySelector("#scheduleRange").textContent = `${formatDate(scheduleWeek)} – ${formatDate(addDays(scheduleWeek, 6))}`;
+  scheduleGrid.replaceChildren();
+  for (const label of ["Day", ...MEAL_TYPES]) appendHeader(label, scheduleGrid);
+
+  DAYS.forEach((day, index) => {
+    const date = addDays(scheduleWeek, index);
+    const dateKey = toDateKey(date);
+    const dateLabel = formatDate(date);
+    const today = dateKey === toDateKey(new Date());
+    const dayLabel = document.createElement("div");
+    dayLabel.className = `day-label${today ? " today-row today-start" : ""}`;
+    dayLabel.innerHTML = `<strong>${day}</strong><span>${dateLabel}</span>`;
+    scheduleGrid.append(dayLabel);
+    for (const mealType of MEAL_TYPES) {
+      const key = `${dateKey}:${mealType.toLowerCase()}`;
+      const ids = getAssignedMealIds(key);
+      const names = ids.map(id => state.meals.find(item => item.id === id)?.name || "Unavailable meal");
+      const alreadyAdded = ids.includes(scheduleMealId);
+      const available = Boolean(meal) && !alreadyAdded && ids.length < MAX_DISHES_PER_SLOT;
+      const slot = document.createElement("button");
+      slot.type = "button";
+      slot.className = `planner-cell schedule-slot${today ? " today-row" : ""}`;
+      slot.dataset.key = key;
+      slot.setAttribute("aria-disabled", String(!available));
+      const action = alreadyAdded ? "Added" : ids.length >= MAX_DISHES_PER_SLOT ? "Full" : meal ? "+ Add" : "Unavailable";
+      slot.setAttribute("aria-label", [day, dateLabel, mealType, ...names, action].join(", "));
+      for (const name of names) {
+        const label = document.createElement("span");
+        label.className = "meal-name";
+        label.textContent = name;
+        slot.append(label);
+      }
+      const hint = document.createElement("span");
+      hint.className = "schedule-action";
+      hint.textContent = action;
+      slot.append(hint);
+      if (available) slot.addEventListener("click", async () => {
+        if (state.saving) return;
+        scheduleStatus.textContent = "Saving…";
+        const message = `${meal.name} added to ${day}, ${dateLabel} for ${mealType.toLowerCase()}.`;
+        const saved = await saveSlotMeals(scheduleDialog, key, [...ids, meal.id], message);
+        scheduleStatus.textContent = saved ? message : "";
+        const restoreFocus = document.activeElement === slot;
+        renderSchedule();
+        if (restoreFocus) scheduleGrid.querySelector(`[data-key="${key}"]`).focus({ preventScroll: true });
+      });
+      scheduleGrid.append(slot);
+    }
+  });
 }
 
 function getReferenceUrl(notes) {
@@ -650,9 +796,10 @@ function getReferenceUrl(notes) {
 }
 
 function showMealReference(mealId) {
+  if (savedMealsContent) setMealsExpanded(true);
   state.expandedMealId = mealId;
   renderMeals();
-  const card = Array.from(mealList.children).find(item => item.dataset.mealId === mealId);
+  const card = mealList.querySelector(`[data-meal-id="${CSS.escape(mealId)}"]`);
   if (!card) {
     return;
   }
@@ -707,32 +854,28 @@ async function deleteMeal(mealId) {
   return saveData(deleteMealDialog, { meals, assignments }, "Meal deleted");
 }
 
-function appendHeader(text) {
+function appendHeader(text, grid) {
   const header = document.createElement("div");
   header.className = "planner-header";
   header.textContent = text;
-  plannerGrid.append(header);
+  grid.append(header);
 }
 
 function getAssignedMealIds(slotKey, assignments = state.assignments) {
   const value = assignments[slotKey];
   const ids = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
-  return [...new Set(ids.filter(id => typeof id === "string" && id))].slice(0, 2);
+  return [...new Set(ids.filter(id => typeof id === "string" && id))].slice(0, MAX_DISHES_PER_SLOT);
 }
 
 function setSlotMealIds(assignments, slotKey, ids) {
   if (ids.length === 0) {
     delete assignments[slotKey];
   } else {
-    assignments[slotKey] = ids.length === 1 ? ids[0] : ids.slice(0, 2);
+    assignments[slotKey] = ids.length === 1 ? ids[0] : ids.slice(0, MAX_DISHES_PER_SLOT);
   }
 }
 
-async function updateSlotMeals(slotKey, ids, message) {
-  if (state.saving) {
-    return;
-  }
-
+function saveSlotMeals(dialog, slotKey, ids, message, canRetry) {
   const originalIds = getAssignedMealIds(slotKey);
   const buildChanges = planner => {
     const assignments = { ...planner.assignments };
@@ -744,12 +887,17 @@ async function updateSlotMeals(slotKey, ids, message) {
     const sameSlot = originalIds.length === currentIds.length
       && originalIds.every((id, index) => id === currentIds[index]);
     const validMeals = ids.every(id => latest.meals.some(meal => meal.id === id));
-    return sameSlot && validMeals ? buildChanges(latest) : null;
+    return sameSlot && validMeals && (!canRetry || canRetry(latest)) ? buildChanges(latest) : null;
   };
 
+  return saveData(dialog, buildChanges(state), message, rebase);
+}
+
+async function updateSlotMeals(slotKey, ids, message) {
+  if (state.saving) return;
   state.assignmentSaving = true;
   renderAssignDialog();
-  if (await saveData(assignDialog, buildChanges(state), message, rebase)) {
+  if (await saveSlotMeals(assignDialog, slotKey, ids, message)) {
     state.mealChoiceId = null;
     mealPickerInput.value = "";
     closeMealOptions();
@@ -877,7 +1025,7 @@ function updateMealPicker() {
   if (!slot) {
     return;
   }
-  const canAdd = getAssignedMealIds(slot.key).length < 2 && availableMealsForSlot().length > 0;
+  const canAdd = getAssignedMealIds(slot.key).length < MAX_DISHES_PER_SLOT && availableMealsForSlot().length > 0;
   addToSlotControls.hidden = !canAdd;
   mealPickerInput.disabled = state.assignmentSaving || !canAdd;
   mealPickerToggle.disabled = state.assignmentSaving || !canAdd;
@@ -924,10 +1072,10 @@ function renderAssignDialog() {
     assignedMeals.append(row);
   });
 
-  if (assignedIds.length === 2) {
+  if (assignedIds.length >= MAX_DISHES_PER_SLOT) {
     const message = document.createElement("p");
     message.className = "slot-message";
-    message.textContent = "Two meals planned. Remove one to add another.";
+    message.textContent = `All ${MAX_DISHES_PER_SLOT} dishes are planned. Remove one to add another.`;
     assignedMeals.append(message);
   }
 
@@ -1028,9 +1176,27 @@ function showToast(message) {
   toastTimer = setTimeout(() => toast.classList.remove("visible"), 2400);
 }
 
+const mealSuggestions = typeof setupMealSuggestions === "function" ? setupMealSuggestions() : null;
 void syncPlanner();
 window.setInterval(syncPlanner, SYNC_INTERVAL_MS);
 window.addEventListener("focus", syncPlanner);
 window.addEventListener("pageshow", syncPlanner);
 window.addEventListener("online", syncPlanner);
 document.addEventListener("visibilitychange", syncPlanner);
+
+document.querySelector('#lockPlannerButton').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const response = await fetch('auth.php', {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'logout' }),
+    });
+    if (!response.ok) throw new Error('Could not lock this browser. Please try again.');
+    window.location.replace('./');
+  } catch (error) {
+    showToast(error.message);
+    button.disabled = false;
+  }
+});
