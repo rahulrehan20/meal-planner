@@ -11,7 +11,7 @@ from fractions import Fraction
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-PUBLISHERS = ('www.cookwithmanali.com', 'hebbarskitchen.com', 'pipingpotcurry.com')
+PUBLISHERS = ('www.cookwithmanali.com', 'hebbarskitchen.com', 'pipingpotcurry.com', 'feelgoodfoodie.net')
 HOSTS = set(PUBLISHERS) | {'www.youtube.com'}
 LIMIT = 4_000_000
 
@@ -64,7 +64,8 @@ def ingredient(line):
 def lookup(query):
     def search(host):
         try:
-            rows=json.loads(fetch('https://'+host+'/wp-json/wp/v2/search?'+urlencode({'search':query,'per_page':6,'subtype':'post'})))
+            subtype = 'recipe' if host == 'feelgoodfoodie.net' else 'post'
+            rows=json.loads(fetch('https://'+host+'/wp-json/wp/v2/search?'+urlencode({'search':query,'per_page':6,'subtype':subtype})))
             return [{'title':clean(r['title'])[:150],'url':r['url']} for r in rows if permitted(r['url']) and '/hi/' not in r['url']]
         except (OSError,ValueError,KeyError,TypeError): return []
     with ThreadPoolExecutor(max_workers=len(PUBLISHERS)) as pool:
@@ -210,13 +211,19 @@ def dish_title(text):
     head = re.sub(r'\s+recipe$', '', head)
     return ' '.join(re.findall(r'\w+',head))
 
+def recipe_query(name):
+    plain_name = ' '.join(name.casefold().split()).replace('yoghurt', 'yogurt')
+    if re.fullmatch(r'(?:(?:fruit(?: and yogurt)?|yogurt) )?parfaits?', plain_name):
+        return 'fruit and yogurt parfaits'
+    return 'basmati rice' if plain_name == 'plain rice' else name
+
 def automatic_recipe(name, video):
     if video:
         try:
             return main({'action':'video','video':video})
         except (ValueError,OSError):
             pass
-    query = {'plain rice':'basmati rice'}.get(name.casefold(),name)
+    query = recipe_query(name)
     for row in lookup(query):
         if dish_title(query) != dish_title(row['title']):
             continue
@@ -234,12 +241,13 @@ def main(params):
     if params['action']=='search':
         q=clean(params.get('name',''))[:80]
         if not q:raise ValueError('Enter a dish name first.')
-        return {'choices':lookup(q)}
+        return {'choices':lookup(recipe_query(q))}
     if params['action']=='video':rec=youtube_recipe(params.get('video',''))
     elif params['action']=='import':
         url=params.get('url','')
         u=urlsplit(url)
-        if not permitted(url) or u.hostname not in PUBLISHERS or not re.fullmatch(r'/[a-z0-9-]+/?',u.path) or u.query or u.fragment:
+        path_pattern = r'/recipe/[a-z0-9-]+/?' if u.hostname == 'feelgoodfoodie.net' else r'/[a-z0-9-]+/?'
+        if not permitted(url) or u.hostname not in PUBLISHERS or not re.fullmatch(path_pattern,u.path) or u.query or u.fragment:
             raise ValueError('Choose a recipe from the search results.')
         rec=web_recipe(url)
     else:raise ValueError('Unknown action.')
