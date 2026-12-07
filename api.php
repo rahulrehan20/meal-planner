@@ -161,12 +161,34 @@ function saveData(
         }
 
         $deletion = $current['lastDeletion'] ?? null;
+        $checked = (array)($current['shoppingChecked'] ?? []);
         $result = (object)[];
         if ($undoId !== null) {
             [$data, $result] = restoreDeletion($current, $undoId);
             $deletion = null;
+        } elseif (isset($payload['shoppingCheck'])) {
+            $checked = updateShoppingCheck($checked, $payload['shoppingCheck']);
+            $data = ['meals' => $current['meals'], 'assignments' => $current['assignments']];
         } else {
             $data = validatePlanner($payload);
+            // Older meal editors resend a dish without the optional recipe field.
+            $existing = array_column($current['meals'], null, 'id');
+            foreach ($data['meals'] as $i => $meal) {
+                if (!isset($meal['recipe']) && isset($existing[$meal['id']]->recipe)) {
+                    $data['meals'][$i]['recipe'] = $existing[$meal['id']]->recipe;
+                } elseif (isset($meal['recipe'], $existing[$meal['id']]->recipe)) {
+                    if (!array_key_exists('servingsEstimated', $meal['recipe'])
+                        && !empty($existing[$meal['id']]->recipe->servingsEstimated)
+                        && ($meal['recipe']['servings'] ?? null) === ($existing[$meal['id']]->recipe->servings ?? null)) {
+                        $data['meals'][$i]['recipe']['servingsEstimated'] = true;
+                    }
+                    foreach (['ingredientSource','methodSource','personallyEdited'] as $key) {
+                        if (!array_key_exists($key, $meal['recipe']) && isset($existing[$meal['id']]->recipe->$key)) {
+                            $data['meals'][$i]['recipe'][$key] = $existing[$meal['id']]->recipe->$key;
+                        }
+                    }
+                }
+            }
             // Older tabs display only two dishes and can silently drop the rest on edit.
             if (!isset($payload['slotCapacity'])) {
                 foreach ($current['assignments'] as $slot => $ids) {
@@ -180,6 +202,7 @@ function saveData(
         if ($requestId !== null) {
             $recent[$requestId] = (object)['fingerprint' => $fingerprint, 'result' => $result];
         }
+        if ($checked) $data['shoppingChecked'] = (object)$checked;
         $data['recentSaves'] = (object)array_slice($recent, -64, null, true);
         $data['lastDeletion'] = $deletion;
         $data['updatedAt'] = gmdate('c');
@@ -281,6 +304,78 @@ function restoreDeletion(array $current, string $undoId): array
     return [$data, (object)['restoredSlots' => $restored, 'skippedSlots' => $skipped]];
 }
 
+function updateShoppingCheck(array $checked, mixed $change): array
+{
+    $week = $change['week'] ?? null;
+    $key = $change['item'] ?? null;
+    $date = is_string($week) && preg_match('/^\d{4}-\d{2}-\d{2}$/D', $week)
+        ? DateTimeImmutable::createFromFormat('!Y-m-d', $week) : false;
+    if (!$date || $date->format('Y-m-d') !== $week || $date->format('N') !== '1'
+        || !is_string($key) || trim($key) === '' || strlen($key) > 512 || !is_bool($change['checked'] ?? null)) {
+        throw new InvalidArgumentException('Invalid shopping list item.');
+    }
+    $items = (array)($checked[$week] ?? []);
+    if ($change['checked']) $items[$key] = true;
+    else unset($items[$key]);
+    if ($items) $checked[$week] = (object)$items;
+    else unset($checked[$week]);
+    return $checked;
+}
+
+function recipeText(mixed $value, int $limit): string
+{
+    if (!is_string($value) || truncateText($value, $limit) !== $value) {
+        throw new InvalidArgumentException('A recipe field is invalid or too long.');
+    }
+    return trim($value);
+}
+
+function normalizeRecipe(mixed $value): array
+{
+    if (!is_array($value) && !is_object($value)) throw new InvalidArgumentException('Invalid recipe.');
+    $recipe = (array)$value;
+    $servings = $recipe['servings'] ?? null;
+    $minutes = $recipe['prepMinutes'] ?? null;
+    if (($servings !== null && (!is_int($servings) || $servings < 1 || $servings > 999))
+        || ($minutes !== null && (!is_int($minutes) || $minutes < 0 || $minutes > 10080))) {
+        throw new InvalidArgumentException('Invalid servings or prep time.');
+    }
+    $rows = $recipe['ingredients'] ?? [];
+    if (!is_array($rows) || !array_is_list($rows) || count($rows) > 100) {
+        throw new InvalidArgumentException('A recipe can contain up to 100 ingredients.');
+    }
+    $ingredients = [];
+    foreach ($rows as $row) {
+        $row = (array)$row;
+        $name = recipeText($row['name'] ?? '', 100);
+        $amount = $row['amount'] ?? null;
+        if ($name === '' || ($amount !== null && ((!is_int($amount) && !is_float($amount)) || $amount <= 0 || $amount > 1000000))) {
+            throw new InvalidArgumentException('Check the ingredient name and quantity.');
+        }
+        $ingredients[] = ['name' => $name, 'amount' => $amount, 'unit' => recipeText($row['unit'] ?? '', 32),
+            'aisle' => recipeText($row['aisle'] ?? '', 60)];
+    }
+    $result = ['servings' => $servings, 'prepMinutes' => $minutes,
+        'steps' => recipeText($recipe['steps'] ?? '', 5000), 'ingredients' => $ingredients];
+    foreach (['ingredientSource','methodSource'] as $key) {
+        if (!array_key_exists($key, $recipe)) continue;
+        $url = recipeText($recipe[$key], 1000);
+        if ($url !== '' && (!filter_var($url, FILTER_VALIDATE_URL) || parse_url($url, PHP_URL_SCHEME) !== 'https')) {
+            throw new InvalidArgumentException('Invalid recipe source link.');
+        }
+        $result[$key] = $url;
+    }
+    if (array_key_exists('servingsEstimated', $recipe)) {
+        if (!is_bool($recipe['servingsEstimated'])) throw new InvalidArgumentException('Invalid serving estimate.');
+        $result['servingsEstimated'] = $recipe['servingsEstimated'] && $servings !== null;
+    }
+    if (array_key_exists('personallyEdited', $recipe)) {
+        if (!is_bool($recipe['personallyEdited'])) throw new InvalidArgumentException('Invalid recipe edit flag.');
+        $result['personallyEdited'] = $recipe['personallyEdited'];
+    }
+    return $result;
+}
+
 function normalizeMeals(array $meals): array
 {
     $cleanMeals = [];
@@ -299,12 +394,14 @@ function normalizeMeals(array $meals): array
             throw new InvalidArgumentException('Each meal needs a valid ID and a name.');
         }
 
-        $cleanMeals[] = [
+        $cleanMeal = [
             'id' => $id,
             'name' => truncateText($name, 80),
             'notes' => truncateText(trim($meal['notes'] ?? ''), 500),
             'createdAt' => truncateText($meal['createdAt'] ?? gmdate('c'), 40),
         ];
+        if (array_key_exists('recipe', $meal)) $cleanMeal['recipe'] = normalizeRecipe($meal['recipe']);
+        $cleanMeals[] = $cleanMeal;
     }
     return $cleanMeals;
 }

@@ -90,6 +90,7 @@ document.querySelector("#addMealButton").addEventListener("click", () => {
   state.newMeal = { id: createMealId(), createdAt: new Date().toISOString() };
   saveRequests.delete(mealDialog);
   mealForm.reset();
+  loadRecipeForm();
   setSaveError(mealDialog);
   mealDialogTitle.textContent = "Add Meal";
   saveMealButton.textContent = "Save meal";
@@ -109,6 +110,7 @@ function openEditMealDialog(mealId) {
   mealForm.reset();
   setSaveError(mealDialog);
   mealNameInput.value = meal.name;
+  loadRecipeForm(meal.recipe);
   mealNotesInput.value = meal.notes || "";
   mealDialogTitle.textContent = "Edit Meal";
   saveMealButton.textContent = "Save changes";
@@ -177,7 +179,7 @@ mealPickerToggle.addEventListener("click", () => {
   }
 });
 document.addEventListener("pointerdown", event => {
-  if (assignDialog.open && !mealPicker.contains(event.target)) {
+  if (assignDialog.open && !mealPicker.contains(event.target) && !transferDetails.contains(event.target)) {
     closeMealOptions();
   }
 });
@@ -220,6 +222,7 @@ mealForm.addEventListener("submit", async event => {
     id: (previousMeal ?? state.newMeal).id,
     name,
     notes,
+    recipe: readRecipeForm(),
     createdAt: (previousMeal ?? state.newMeal).createdAt,
   };
   const meals = [...state.meals];
@@ -231,13 +234,26 @@ mealForm.addEventListener("submit", async event => {
   state.mealSaving = true;
   saveMealButton.disabled = true;
   mealNameInput.readOnly = mealNotesInput.readOnly = true;
+  recipeFields.disabled = true;
   const label = saveMealButton.textContent;
+  let message = previousMeal ? "Meal updated" : "Meal saved";
+  if (!previousMeal && !meal.recipe.ingredients.length && !meal.recipe.steps
+      && !["plate", "outside"].includes(normalizedMealName(name)) && !saveRequests.has(mealDialog)) {
+    saveMealButton.textContent = "Finding recipe…";
+    state.saving = true;
+    try {
+      message = await autofillNewMeal(meal);
+    } finally {
+      state.saving = false;
+    }
+  }
   saveMealButton.textContent = "Saving…";
   const saved = await saveData(mealDialog, { meals, assignments: state.assignments },
-    previousMeal ? "Meal updated" : "Meal saved",
+    message,
     latest => rebaseMeal(meal, previousMeal, latest));
   state.mealSaving = false;
   mealNameInput.readOnly = mealNotesInput.readOnly = false;
+  recipeFields.disabled = false;
   saveMealButton.textContent = label;
   if (saved) {
     mealDialog.close();
@@ -392,6 +408,7 @@ function applySavedData(data) {
     throw new Error("The server did not return a valid planner. Your changes are still in this tab.");
   }
   state.meals = data.meals;
+  state.shoppingChecked = data.shoppingChecked ?? {};
   state.assignments = data.assignments;
   state.revision = data.revision;
   state.lastDeletion = data.lastDeletion ?? null;
@@ -505,6 +522,9 @@ function rebaseMeal(draft, original, latest) {
     if (current[field] !== original[field] && current[field] !== draft[field]) return null;
     updated[field] = draft[field];
   }
+  const recipe = mergeRecipe(draft.recipe, original.recipe, current.recipe);
+  if (recipe.conflicts.length) return null;
+  updated.recipe = recipe.value;
   return {
     meals: latest.meals.map(meal => meal.id === updated.id ? updated : meal),
     assignments: latest.assignments,
@@ -525,6 +545,9 @@ function applySaveConflict(dialog, latest, message) {
       conflicts.push(`Saved ${field}: "${current[field] || "(empty)"}".`);
     }
   }
+  const recipe = mergeRecipe(readRecipeForm(), previous.recipe, current.recipe);
+  if (JSON.stringify(readRecipeForm()) !== JSON.stringify(recipe.value)) fillRecipeFields(recipe.value);
+  if (recipe.conflicts.length) conflicts.push(`Review your recipe edits to ${recipe.conflicts.join(", ")} before saving again.`);
   if (conflicts.length) throw new Error(`${message} ${conflicts.join(" ")}`);
 }
 
@@ -546,6 +569,8 @@ function render() {
   renderPlanner();
   mealSuggestions?.plannerRendered();
   renderMeals();
+  if (shoppingDialog.open) renderShopping();
+  if (recipeCard.open) renderRecipeCard();
   undoDeleteButton.hidden = !state.lastDeletion;
 }
 
@@ -555,7 +580,7 @@ function renderWeekHeader() {
   const difference = Math.round((state.weekStart - todayStart) / (7 * 24 * 60 * 60 * 1000));
 
   weekLabel.textContent = difference === 0 ? "Current week" : difference > 0 ? `${difference} week${difference > 1 ? "s" : ""} ahead` : `${Math.abs(difference)} week${Math.abs(difference) > 1 ? "s" : ""} back`;
-  weekRange.textContent = `${formatDate(state.weekStart)} - ${formatDate(end)}`;
+  weekRange.textContent = `${formatDate(state.weekStart)} – ${formatDate(end)}`;
 }
 
 function renderPlanner() {
@@ -590,7 +615,8 @@ function renderPlanner() {
         meals.forEach(meal => {
           const row = document.createElement("div");
           const hasNotes = Boolean(String(meal.notes || "").trim());
-          row.className = `slot-meal-row${hasNotes ? " has-reference" : ""}`;
+          const hasRecipe = hasRecipeDetails(meal.recipe);
+          row.className = `slot-meal-row${hasNotes || hasRecipe ? " has-reference" : ""}`;
           const openButton = document.createElement("button");
           openButton.type = "button";
           openButton.className = "slot-meal-open";
@@ -598,16 +624,21 @@ function renderPlanner() {
           openButton.setAttribute("aria-label", `Change ${day} ${mealType} meals`);
           row.append(openButton);
 
-          if (hasNotes) {
+          if (hasNotes || hasRecipe) {
             const noteButton = document.createElement("button");
             noteButton.type = "button";
             noteButton.className = "reference-button";
-            noteButton.textContent = getReferenceUrl(meal.notes) ? "🔗" : "📝";
-            noteButton.title = "View saved meal notes";
-            noteButton.setAttribute("aria-label", `View notes for ${meal.name}`);
+            const automatic = hasRecipe && !hasNotes && !meal.recipe.personallyEdited
+              && Boolean(meal.recipe.ingredientSource || meal.recipe.methodSource);
+            const label = automatic ? "autofilled recipe" : hasRecipe ? "recipe" : "notes";
+            if (automatic) noteButton.classList.add("autofilled-recipe");
+            noteButton.textContent = automatic ? "🤖" : getReferenceUrl(meal.notes) ? "🔗" : "📝";
+            noteButton.title = automatic ? "View autofilled recipe" : hasRecipe ? "View recipe" : "View saved meal notes";
+            noteButton.setAttribute("aria-label", `View ${label} for ${meal.name}`);
             noteButton.addEventListener("click", event => {
               event.stopPropagation();
-              showMealReference(meal.id);
+              if (hasRecipe) openRecipeCard(meal.id);
+              else showMealReference(meal.id);
             });
             row.append(noteButton);
           }
@@ -660,13 +691,20 @@ function setMealsExpanded(expanded) {
   mealListToggle.querySelector("span").textContent = expanded ? "−" : "+";
 }
 
-mealListToggle?.addEventListener("click", () => setMealsExpanded(savedMealsContent.hidden));
+mealListToggle?.addEventListener("click", () => {
+  if (!savedMealsContent.hidden && !librarySearch.hidden) closeLibrarySearch();
+  setMealsExpanded(savedMealsContent.hidden);
+});
 
 function renderMeals() {
   mealCount.textContent = `${state.meals.length} saved`;
   mealList.innerHTML = "";
 
-  for (const [group, meals] of groupMealsByHistory()) {
+  let matches = 0;
+  for (const [group, allMeals] of groupMealsByHistory()) {
+    const meals = librarySearch.hidden ? allMeals : allMeals.filter(matchesLibrarySearch);
+    if (!librarySearch.hidden && !meals.length) continue;
+    matches += meals.length;
     const section = document.createElement("section");
     const heading = document.createElement("h3");
     heading.textContent = group;
@@ -681,13 +719,15 @@ function renderMeals() {
       card.innerHTML = `
         <div class="meal-card-content">
           <strong>${escapeHtml(meal.name)}</strong>
-          <span class="meal-card-notes">${meal.notes ? linkifyText(meal.notes) : "No notes saved."}</span>
+          <span class="meal-card-notes">${meal.notes ? linkifyText(meal.notes) : hasRecipeDetails(meal.recipe) ? "" : "No notes saved."}</span>
+          ${hasRecipeDetails(meal.recipe) ? '<button type="button" class="text-action view-recipe">View recipe</button>' : ""}
         </div>
         <button class="meal-card-open" type="button" aria-label="Edit ${escapeHtml(meal.name)}"></button>
         <button class="meal-schedule-button" type="button" aria-label="Schedule ${escapeHtml(meal.name)}" title="Schedule meal">+</button>
         <button class="meal-delete-button" type="button" aria-label="Delete ${escapeHtml(meal.name)}" title="Delete">x</button>
       `;
       card.querySelector(".meal-card-open").addEventListener("click", () => openEditMealDialog(meal.id));
+      card.querySelector(".view-recipe")?.addEventListener("click", () => openRecipeCard(meal.id));
       card.querySelector(".meal-schedule-button").addEventListener("click", () => openScheduleDialog(meal));
       card.querySelector(".meal-delete-button").addEventListener("click", event => {
         event.stopPropagation();
@@ -695,6 +735,10 @@ function renderMeals() {
       });
       list.append(card);
     }
+  }
+  if (!librarySearch.hidden) {
+    mealCount.textContent = `${matches} of ${state.meals.length}`;
+    if (!matches) mealList.textContent = "No meals match your search.";
   }
 }
 
@@ -796,6 +840,7 @@ function getReferenceUrl(notes) {
 }
 
 function showMealReference(mealId) {
+  if (!librarySearch.hidden) closeLibrarySearch();
   if (savedMealsContent) setMealsExpanded(true);
   state.expandedMealId = mealId;
   renderMeals();
@@ -1045,6 +1090,7 @@ function renderAssignDialog() {
 
   const assignedIds = getAssignedMealIds(slot.key);
   assignedMeals.replaceChildren();
+  updateTransferPreview();
 
   if (assignedIds.length === 0) {
     const message = document.createElement("p");
@@ -1086,6 +1132,7 @@ function openAssignDialog(slot) {
   saveRequests.delete(assignDialog);
   setSaveError(assignDialog);
   state.selectedSlot = slot;
+  resetTransfer(slot);
   assignSlotLabel.textContent = `${slot.day}, ${formatDate(slot.date)} - ${slot.mealType}`;
   state.mealChoiceId = null;
   mealPickerInput.value = "";
@@ -1116,15 +1163,11 @@ function addDays(date, days) {
 }
 
 function toDateKey(date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  return `${String(date.getFullYear()).padStart(4, "0")}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
 function formatDate(date) {
-  return date.toLocaleDateString(undefined, {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-  });
+  return toDateKey(date).split("-").reverse().join("-");
 }
 
 function escapeHtml(value) {
@@ -1177,6 +1220,7 @@ function showToast(message) {
 }
 
 const mealSuggestions = typeof setupMealSuggestions === "function" ? setupMealSuggestions() : null;
+setupMealTools();
 void syncPlanner();
 window.setInterval(syncPlanner, SYNC_INTERVAL_MS);
 window.addEventListener("focus", syncPlanner);
